@@ -3378,6 +3378,132 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
 
 
 # ============================================================
+# 媒体直链下载转发（m3u8 / mpd / 视频直链 / 图片直链）
+#
+# 收到媒体直链后：流媒体与视频直链用 yt-dlp 下载最高画质并合并为
+# mp4，图片直链直接下载，最后走 upload_media_group 发到目标频道
+# （视频自动带封面图，超过 SPLIT_SIZE_MB 的视频自动切片）。
+# ============================================================
+# >>> 修改开始：媒体直链下载转发
+MEDIA_URL_RE = re.compile(
+    r"https?://[^\s<>\"']+?\.(?:m3u8|mpd|mp4|webm|mkv|flv|mov|m4v|jpg|jpeg|png|webp)(?:\?[^\s<>\"']*)?",
+    re.IGNORECASE,
+)
+MEDIA_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+YTDLP_FORMATS = ("bv*+ba/best", "best")
+
+
+def extract_media_urls(text):
+    urls = []
+    seen = set()
+    for match in MEDIA_URL_RE.finditer(text or ""):
+        url = match.group(0)
+        if url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
+
+def _media_url_suffix(url):
+    return Path(url.split("?", 1)[0]).suffix.lower()
+
+
+async def download_image_url(url, dest_dir):
+    """图片直链：直接 HTTP 下载，返回文件路径。"""
+    suffix = _media_url_suffix(url) or ".jpg"
+    dest = Path(dest_dir) / f"image{suffix}"
+    proc = await asyncio.create_subprocess_exec(
+        "curl", "-fsSL",
+        "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "-o", str(dest),
+        url,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+        raise RuntimeError(
+            "图片下载失败："
+            + stderr.decode("utf-8", errors="ignore").strip()[-200:]
+        )
+    return dest
+
+
+async def download_stream_url(url, dest_dir):
+    """流媒体/视频直链：用 yt-dlp 下载最高画质，合并/转封装为 mp4。"""
+    dest_dir = Path(dest_dir)
+    base_cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--no-playlist",
+        "--merge-output-format", "mp4",
+        "--remux-video", "mp4",
+        "--retries", "10",
+        "--fragment-retries", "10",
+        "-o", str(dest_dir / "media.%(ext)s"),
+    ]
+    last_error = ""
+    for fmt in YTDLP_FORMATS:
+        proc = await asyncio.create_subprocess_exec(
+            *base_cmd, "-f", fmt, url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode == 0:
+            files = [
+                p for p in dest_dir.glob("media.*")
+                if p.is_file()
+                and p.stat().st_size > 0
+                and p.suffix.lower()
+                not in MEDIA_IMAGE_SUFFIXES + (".part", ".ytdl")
+            ]
+            if files:
+                return max(files, key=lambda p: p.stat().st_size)
+        last_error = stderr.decode("utf-8", errors="ignore").strip()
+    raise RuntimeError("yt-dlp 下载失败：" + last_error[-300:])
+
+
+async def run_media_url_job(url, target, status_message):
+    """下载一条媒体直链并转发到目标频道，结束后清理临时文件。"""
+    job_dir = CACHE_DIR / f"url_{uuid.uuid4().hex[:12]}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        await edit_status(status_message, f"⬇️ 正在下载：\n{url}")
+        if _media_url_suffix(url) in MEDIA_IMAGE_SUFFIXES:
+            media_file = await download_image_url(url, job_dir)
+        else:
+            media_file = await download_stream_url(url, job_dir)
+
+        output_files = [media_file]
+        if (
+            is_video(media_file)
+            and file_size(media_file) > SPLIT_SIZE_MB * 1024 * 1024
+        ):
+            output_files = await split_video_ffmpeg(
+                media_file,
+                job_dir / "parts",
+                status_message=status_message,
+            )
+
+        await upload_media_group(
+            output_files,
+            target,
+            status_message=status_message,
+        )
+        await edit_status(status_message, "✅ 转发完成")
+    except Exception as e:
+        logging.exception("Media URL job failed: %s", url)
+        try:
+            await edit_status(status_message, f"❌ 处理失败：{e}")
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+# <<< 修改结束
+
+
+# ============================================================
 # 命令
 # ============================================================
 @client.on(events.NewMessage(pattern=r"^/start$"))
@@ -3412,11 +3538,13 @@ async def start_handler(event):
         "🚀 区间批量转发（未限制转发的频道，个人号原生转发，不下载不上传）：\n"
         "/range 起始链接 结束链接\n"
         "/range 起始链接 end\n"
-        "/range 起始链接 结束链接 -m（跳过评论区）"
+        "/range 起始链接 结束链接 -m（跳过评论区）\n\n"
+        "🎬 媒体直链：直接发送 m3u8 / mpd / mp4 等视频直链或图片直链，"
+        "自动下载并转发（视频取最高画质、自动带封面图）"
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/target(?:\s+(-100\d+))?$"))
+@client.on(events.NewMessage(pattern=r"^/target(?:\s+(-100\d+|default))?$"))
 async def target_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -3428,9 +3556,21 @@ async def target_handler(event):
     if not target:
         await event.reply(
             "用法：\n"
-            "/target -1001234567890"
+            "/target -1001234567890\n"
+            "/target default（恢复默认目标频道）"
         )
         return
+
+    # >>> 修改开始：/target default 恢复默认目标
+    if target == "default":
+        user["target"] = DEFAULT_TARGET_CHAT_ID
+        save_users(USERS)
+
+        await event.reply(
+            f"已恢复默认目标频道：{DEFAULT_TARGET_CHAT_ID}"
+        )
+        return
+    # <<< 修改结束
 
     user["target"] = int(target)
     save_users(USERS)
@@ -4123,6 +4263,19 @@ async def link_handler(event):
         return
     if event.raw_text.startswith("/"):
         return
+
+    # >>> 修改开始：媒体直链（m3u8 / mp4 / 图片等）下载转发
+    media_urls = extract_media_urls(event.raw_text)
+    if media_urls:
+        media_target = get_user(event.sender_id)["target"]
+        for media_url in media_urls:
+            media_status = await event.reply(
+                f"🎬 收到媒体链接，开始处理：\n{media_url}"
+            )
+            asyncio.create_task(
+                run_media_url_job(media_url, media_target, media_status)
+            )
+    # <<< 修改结束
 
     # 一条消息中允许粘贴任意多个 Telegram 链接。
     # 一条消息中允许粘贴任意多个 Telegram 链接。

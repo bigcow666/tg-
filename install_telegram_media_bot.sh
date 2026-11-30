@@ -108,7 +108,8 @@ echo "[5/10] 安装 Python 依赖..."
     cryptg \
     pillow \
     hachoir \
-    aiohttp
+    aiohttp \
+    yt-dlp
 
 echo "[6/10] 检查环境..."
 "$VENV/bin/python" - <<'PY'
