@@ -3150,7 +3150,11 @@ async def fetch_comment_media_messages(src_peer, root_msg_id):
 
 
 def pack_comment_chunks(messages):
-    """把评论媒体按相册分组打包成 <= RANGE_BATCH_SIZE 的批次，相册不拆开。"""
+    """把评论媒体打包成转发批次：媒体组单独成批，单条媒体才合并打包。
+
+    媒体组只要和别的消息混在同一次转发里，到目标那边就会散成单条，
+    所以每个媒体组必须独占一次转发请求。
+    """
     units = []
     current = []
     current_gid = None
@@ -3170,6 +3174,13 @@ def pack_comment_chunks(messages):
     chunk = []
     for unit in units:
         unit_ids = [m.id for m in unit]
+        if len(unit_ids) > 1:
+            # 媒体组单独成批，不和任何其他消息混转。
+            if chunk:
+                chunks.append(chunk)
+                chunk = []
+            chunks.append(unit_ids)
+            continue
         if chunk and len(chunk) + len(unit_ids) > RANGE_BATCH_SIZE:
             chunks.append(chunk)
             chunk = []
@@ -3287,20 +3298,22 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
                 for m in unit
             )
         )
-        if not has_replies:
+        is_album = len(unit_ids) > 1
+        if not has_replies and not is_album:
             if len(pending_ids) + len(unit_ids) > RANGE_BATCH_SIZE:
                 await flush_pending()
             pending_ids.extend(unit_ids)
             return
 
-        # 带评论的主贴单独转发，随后处理它的评论区。
+        # 带评论的主贴、以及媒体组：单独转发。
+        # 媒体组和别的帖子混在同一次转发里会被拆成单条，必须独占一次转发。
         await flush_pending()
         sent = await safe_forward_batch(src_peer, unit_ids, dst_peer)
         state["last_id"] = unit_ids[-1]
         state["done_count"] = int(state.get("done_count", 0)) + len(unit_ids)
         processed_since_cool += len(unit_ids)
         save_range_state(state)
-        if sent is not None:
+        if sent is not None and has_replies:
             await forward_comments(unit_ids, sent)
         await asyncio.sleep(RANGE_BATCH_INTERVAL)
 
@@ -3544,6 +3557,34 @@ async def start_handler(event):
     )
 
 
+# >>> 修改开始：/target 设置时校验目标类型（频道/超级群/普通群）
+async def describe_target_chat(peer_id):
+    """查目标 ID 是频道、超级群还是普通群。
+
+    返回 (类型名, 标题)；查不到返回 (None, 原因)。
+    先用个人号查（转发/下载都走它，目标一般它在里面），
+    再用机器人号查；两个号都查不到时不存、不改，只报原因。
+    """
+    last_error = None
+    for candidate in (user_client, client):
+        if candidate is None:
+            continue
+        try:
+            entity = await candidate.get_entity(peer_id)
+        except Exception as exc:  # noqa: BLE001 - 只记原因，换下一个号查
+            last_error = exc
+            continue
+        title = getattr(entity, "title", None) or ""
+        if isinstance(entity, types.Channel):
+            if getattr(entity, "megagroup", False):
+                return "超级群", title
+            return "频道", title
+        if isinstance(entity, types.Chat):
+            return "普通群", title
+        return "未知类型", title
+    return None, f"两个号都查不到（{last_error}），可能还没被拉进去"
+
+
 @client.on(events.NewMessage(pattern=r"^/target(?:\s+(-100\d+|default))?$"))
 async def target_handler(event):
     if not is_allowed(event.sender_id):
@@ -3556,8 +3597,8 @@ async def target_handler(event):
     if not target:
         current = user.get("target", DEFAULT_TARGET_CHAT_ID)
         await event.reply(
-            f"你当前的目标频道：{current}\n"
-            f"默认目标频道：{DEFAULT_TARGET_CHAT_ID}\n"
+            f"你当前的目标频道/群组：{current}\n"
+            f"默认目标频道/群组：{DEFAULT_TARGET_CHAT_ID}\n"
             "用法：\n"
             "/target -1001234567890（设置新目标）\n"
             "/target default（恢复默认目标）"
@@ -3566,21 +3607,39 @@ async def target_handler(event):
 
     # >>> 修改开始：/target default 恢复默认目标
     if target == "default":
+        label, extra = await describe_target_chat(DEFAULT_TARGET_CHAT_ID)
         user["target"] = DEFAULT_TARGET_CHAT_ID
         save_users(USERS)
 
-        await event.reply(
-            f"✅ 已恢复默认目标频道：{DEFAULT_TARGET_CHAT_ID}"
-        )
+        if label is None:
+            await event.reply(
+                f"⚠️ 已恢复默认目标：{DEFAULT_TARGET_CHAT_ID}，"
+                f"但类型查不到（{extra}），发不进去时先确认号已在里面"
+            )
+        else:
+            suffix = f"（{extra}）" if extra else ""
+            await event.reply(
+                f"✅ 已恢复默认目标{label}：{DEFAULT_TARGET_CHAT_ID}{suffix}"
+            )
         return
     # <<< 修改结束
+
+    label, extra = await describe_target_chat(int(target))
+    if label is None:
+        await event.reply(
+            f"⚠️ 没设置：目标 {target} 类型查不到（{extra}），"
+            "先把号拉进去再设，当前目标没变"
+        )
+        return
 
     user["target"] = int(target)
     save_users(USERS)
 
+    suffix = f"（{extra}）" if extra else ""
     await event.reply(
-        f"✅ 已设置目标频道：{target}"
+        f"✅ 已设置目标{label}：{target}{suffix}"
     )
+# <<< 修改结束
 
 
 # >>> 修改开始：区间批量转发命令 /range /stop /resume
