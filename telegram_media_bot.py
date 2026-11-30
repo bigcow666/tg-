@@ -3554,10 +3554,13 @@ async def target_handler(event):
     target = event.pattern_match.group(1)
 
     if not target:
+        current = user.get("target", DEFAULT_TARGET_CHAT_ID)
         await event.reply(
+            f"你当前的目标频道：{current}\n"
+            f"默认目标频道：{DEFAULT_TARGET_CHAT_ID}\n"
             "用法：\n"
-            "/target -1001234567890\n"
-            "/target default（恢复默认目标频道）"
+            "/target -1001234567890（设置新目标）\n"
+            "/target default（恢复默认目标）"
         )
         return
 
@@ -3567,7 +3570,7 @@ async def target_handler(event):
         save_users(USERS)
 
         await event.reply(
-            f"已恢复默认目标频道：{DEFAULT_TARGET_CHAT_ID}"
+            f"✅ 已恢复默认目标频道：{DEFAULT_TARGET_CHAT_ID}"
         )
         return
     # <<< 修改结束
@@ -3576,7 +3579,7 @@ async def target_handler(event):
     save_users(USERS)
 
     await event.reply(
-        f"已设置目标频道：{target}"
+        f"✅ 已设置目标频道：{target}"
     )
 
 
@@ -4463,6 +4466,9 @@ async def register_bot_commands():
     commands = [
         types.BotCommand("start", "开始使用"),
         types.BotCommand("target", "设置转存目标"),
+        types.BotCommand("range", "区间批量转发"),
+        types.BotCommand("stop", "暂停区间转发"),
+        types.BotCommand("resume", "继续区间转发"),
         types.BotCommand("status", "查看状态"),
         types.BotCommand("queue", "查看任务队列"),
         types.BotCommand("cancel", "取消一个任务"),
