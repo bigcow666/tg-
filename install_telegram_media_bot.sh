@@ -5,6 +5,7 @@ APP_DIR="/root/tg_media_bot"
 APP="$APP_DIR/telegram_media_bot.py"
 VENV="$APP_DIR/venv"
 SERVICE="/etc/systemd/system/tg-media-bot.service"
+CONFIG="/etc/tg-media-bot/config.json"
 
 echo "=========================================="
 echo " Telegram Media Bot - 一键部署脚本"
@@ -19,6 +20,58 @@ echo "[1/10] 从 GitHub 克隆仓库..."
 if [ -d "$APP_DIR" ]; then
     echo "目录已存在，更新中..."
     cd "$APP_DIR"
+    # >>> 修改开始：旧版写在代码里的配置自动迁移到 /etc 下的 config.json
+    if [ -f "$APP" ] && [ ! -f "$CONFIG" ]; then
+        echo "检测旧版配置，尝试迁移到 $CONFIG ..."
+        mkdir -p "$(dirname "$CONFIG")"
+        python3 - "$APP" "$CONFIG" <<'MIGRATE_PY' || true
+import re, sys
+app_path, config_path = sys.argv[1], sys.argv[2]
+content = open(app_path, encoding='utf-8').read()
+
+def grab(pattern, default=None):
+    m = re.search(pattern, content, re.MULTILINE)
+    return m.group(1) if m else default
+
+api_id = grab(r'^API_ID = (\d+)')
+api_hash = grab(r'^API_HASH = "([^"]*)"')
+bot_token = grab(r'^BOT_TOKEN = "([^"]*)"')
+enable_user = grab(r'^ENABLE_USER_LOGIN = (True|False)', 'False')
+session = grab(r'^USER_SESSION_STRING = "([^"]*)"', '')
+target = grab(r'^DEFAULT_TARGET_CHAT_ID = (-?\d+)')
+cache_gb = grab(r'^MAX_CACHE_GB = (\d+)', '10')
+users_block = grab(r'ALLOWED_USERS = \{([^}]*)\}', '')
+users = re.findall(r'\d+', users_block)
+
+if (not api_id or api_id == '12345678' or not api_hash
+        or api_hash == 'PUT_YOUR_API_HASH_HERE' or not bot_token
+        or ':' not in bot_token or not target or not users):
+    print('未检测到完整的旧配置，跳过迁移（安装时会重新询问）。')
+    sys.exit(0)
+
+import json
+config = {
+    'API_ID': int(api_id),
+    'API_HASH': api_hash,
+    'BOT_TOKEN': bot_token,
+    'ENABLE_USER_LOGIN': enable_user == 'True',
+    'USER_SESSION_STRING': session,
+    'ALLOWED_USERS': [int(u) for u in users],
+    'DEFAULT_TARGET_CHAT_ID': int(target),
+    'MAX_CACHE_GB': int(cache_gb),
+}
+with open(config_path, 'w', encoding='utf-8') as f:
+    json.dump(config, f, ensure_ascii=False, indent=2)
+    f.write('\n')
+print('✓ 旧配置已迁移到 ' + config_path)
+MIGRATE_PY
+        if [ -f "$CONFIG" ]; then
+            chmod 600 "$CONFIG"
+        fi
+    fi
+    # 代码文件恢复为仓库版本，避免本地改过的配置挡住 git pull
+    git checkout -- telegram_media_bot.py 2>/dev/null || true
+    # <<< 修改结束
     git pull
 else
     git clone https://github.com/bigcow666/tg-.git "$APP_DIR"
@@ -78,6 +131,11 @@ ffmpeg -version | head -n 1
 ffprobe -version | head -n 1
 
 echo "[7/10] 交互式配置机器人参数..."
+SKIP_CONFIG=0
+if [ -f "$CONFIG" ]; then
+    echo "检测到已有配置文件 $CONFIG，沿用现有配置，跳过参数输入。"
+    SKIP_CONFIG=1
+else
 echo ""
 echo "=========================================="
 echo "请输入必填参数（所有项都必须填写）"
@@ -164,15 +222,15 @@ while true; do
     fi
 done
 
-# 目标群 ID 验证
+# 目标频道 ID 验证
 while true; do
-    read -p "目标群 ID (例如: -1001234567890): " TARGET_CHAT_ID
+    read -p "目标频道 ID (例如: -1001234567890): " TARGET_CHAT_ID
     if [[ -z "$TARGET_CHAT_ID" ]]; then
-        echo "❌ 目标群 ID 不能为空，请重新输入"
+        echo "❌ 目标频道 ID 不能为空，请重新输入"
         continue
     fi
     if ! [[ "$TARGET_CHAT_ID" =~ ^-?[0-9]+$ ]]; then
-        echo "❌ 目标群 ID 必须是数字，请重新输入"
+        echo "❌ 目标频道 ID 必须是数字，请重新输入"
         continue
     fi
     break
@@ -185,58 +243,48 @@ if ! [[ "$MAX_CACHE_GB" =~ ^[0-9]+$ ]]; then
     echo "⚠️  缓存大小格式错误，使用默认值 10GB"
     MAX_CACHE_GB=10
 fi
+fi
 
 echo ""
-echo "[8/10] 更新配置文件..."
+echo "[8/10] 写入配置文件..."
 
-# 使用 Python 修改配置文件
-"$VENV/bin/python" << PYSCRIPT
-import re
+if [ "$SKIP_CONFIG" = "1" ]; then
+    echo "✓ 沿用已有配置文件 $CONFIG，未修改"
+else
+    # >>> 修改开始：配置写入 /etc 下独立的 config.json，不再修改机器人代码
+    mkdir -p "$(dirname "$CONFIG")"
+    "$VENV/bin/python" << PYSCRIPT
+import json
 
-# 读取配置文件
-with open('$APP', 'r', encoding='utf-8') as f:
-    content = f.read()
-
-# 修改 API_ID
-content = re.sub(r'^API_ID = .*', 'API_ID = $API_ID', content, flags=re.MULTILINE)
-
-# 修改 API_HASH
-content = re.sub(r'^API_HASH = .*', 'API_HASH = "$API_HASH"', content, flags=re.MULTILINE)
-
-# 修改 BOT_TOKEN
-content = re.sub(r'^BOT_TOKEN = .*', 'BOT_TOKEN = "$BOT_TOKEN"', content, flags=re.MULTILINE)
-
-# 修改 DEFAULT_TARGET_CHAT_ID
-content = re.sub(r'^DEFAULT_TARGET_CHAT_ID = .*', 'DEFAULT_TARGET_CHAT_ID = $TARGET_CHAT_ID', content, flags=re.MULTILINE)
-
-# 修改 MAX_CACHE_GB
-content = re.sub(r'^MAX_CACHE_GB = .*', 'MAX_CACHE_GB = $MAX_CACHE_GB', content, flags=re.MULTILINE)
-
-# 修改 ALLOWED_USERS
 users_str = "$ALLOWED_USERS_INPUT"
 users = [int(u.strip()) for u in users_str.split(',') if u.strip()]
 
-if users:
-    allowed_users_str = "ALLOWED_USERS = {\n"
-    for i, user in enumerate(users):
-        if i < len(users) - 1:
-            allowed_users_str += f"    {user},\n"
-        else:
-            allowed_users_str += f"    {user}\n"
-    allowed_users_str += "}"
-    
-    pattern = r'ALLOWED_USERS = \{[^}]*\}'
-    content = re.sub(pattern, allowed_users_str, content, flags=re.DOTALL)
+config = {
+    'API_ID': $API_ID,
+    'API_HASH': "$API_HASH",
+    'BOT_TOKEN': "$BOT_TOKEN",
+    'ENABLE_USER_LOGIN': False,
+    'USER_SESSION_STRING': "",
+    'ALLOWED_USERS': users,
+    'DEFAULT_TARGET_CHAT_ID': $TARGET_CHAT_ID,
+    'MAX_CACHE_GB': $MAX_CACHE_GB,
+}
 
-# 写回文件
-with open('$APP', 'w', encoding='utf-8') as f:
-    f.write(content)
+with open('$CONFIG', 'w', encoding='utf-8') as f:
+    json.dump(config, f, ensure_ascii=False, indent=2)
+    f.write('\n')
 
-print("✓ 配置已更新")
+print('✓ 配置已写入 $CONFIG')
 PYSCRIPT
+    chmod 600 "$CONFIG"
+    # <<< 修改结束
+fi
 
 echo "[9/10] 检查机器人代码..."
 "$VENV/bin/python" -m py_compile "$APP"
+if [ -f "$CONFIG" ]; then
+    "$VENV/bin/python" -m json.tool "$CONFIG" > /dev/null
+fi
 echo "✓ Python 语法检查：OK"
 
 echo "[10/10] 创建 systemd 服务..."
@@ -272,13 +320,17 @@ echo "=========================================="
 echo ""
 echo "📋 配置信息："
 echo "  安装目录: $APP_DIR"
+if [ "$SKIP_CONFIG" = "1" ]; then
+echo "  配置文件: $CONFIG（沿用已有，未修改）"
+else
 echo "  所有者ID: $OWNER_ID"
 echo "  API_ID: $API_ID"
 echo "  API_HASH: ${API_HASH:0:16}..."
 echo "  BOT_TOKEN: ${BOT_TOKEN:0:20}..."
 echo "  授权账号: $ALLOWED_USERS_INPUT"
-echo "  目标群ID: $TARGET_CHAT_ID"
+echo "  目标频道ID: $TARGET_CHAT_ID"
 echo "  缓存限制: ${MAX_CACHE_GB} GB"
+fi
 echo ""
 echo "🚀 常用命令："
 echo "  查看状态: systemctl status tg-media-bot"

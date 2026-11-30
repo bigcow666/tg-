@@ -21,6 +21,7 @@ from telethon.sessions import MemorySession
 from telethon.sessions import StringSession
 # <<< 修改结束
 from telethon.errors import FloodWaitError
+from telethon.errors import AuthKeyDuplicatedError
 from telethon.errors.rpcerrorlist import FileReferenceExpiredError
 
 # ============================================================
@@ -40,7 +41,7 @@ ALLOWED_USERS = {
     123456789,
 }
 
-# 默认目标群；用户也可以用 /target 修改自己的目标群
+# 默认目标频道；用户也可以用 /target 修改自己的目标频道
 DEFAULT_TARGET_CHAT_ID = -1001234567890
 
 # 缓存总上限
@@ -89,11 +90,37 @@ UPLOAD_RANGE_PER_CONNECTION = 32 * 1024 * 1024  # 每路每批约 32 MiB
 UPLOAD_SPEED_UP_RATIO = 1.05
 UPLOAD_SPEED_DOWN_RATIO = 0.85
 
+# >>> 修改开始：独立配置文件（与代码分离，放在代码目录之外，更新代码不覆盖）
+_CONFIG_CANDIDATES = (
+    [Path(os.environ["TG_BOT_CONFIG"])] if os.environ.get("TG_BOT_CONFIG") else []
+) + [Path("/etc/tg-media-bot/config.json")]
+for _config_path in _CONFIG_CANDIDATES:
+    if _config_path.exists():
+        _bot_config = json.loads(_config_path.read_text(encoding="utf-8"))
+        for _config_key in (
+            "API_ID",
+            "API_HASH",
+            "BOT_TOKEN",
+            "ENABLE_USER_LOGIN",
+            "USER_SESSION_STRING",
+            "DEFAULT_TARGET_CHAT_ID",
+            "MAX_CACHE_GB",
+        ):
+            if _config_key in _bot_config:
+                globals()[_config_key] = _bot_config[_config_key]
+        if "ALLOWED_USERS" in _bot_config:
+            ALLOWED_USERS = set(_bot_config["ALLOWED_USERS"])
+        del _bot_config
+        break
+del _config_path, _CONFIG_CANDIDATES
+# <<< 修改结束
+
 BASE_DIR = Path(__file__).parent.resolve()
 CACHE_DIR = BASE_DIR / "cache"
 CONFIG_FILE = BASE_DIR / "bot_users.json"
 LOG_FILE = BASE_DIR / "bot.log"
 LOCK_FILE = BASE_DIR / "bot.lock"
+USER_LOCK_FILE = BASE_DIR / "user_session.lock"
 
 # 缓存复用策略：
 # 新任务建立时优先寻找同一源消息的完整缓存；未被连续 3 个新任务使用的缓存删除。
@@ -145,6 +172,36 @@ def acquire_single_instance():
 
     lock_handle.write(str(__import__("os").getpid()))
     lock_handle.flush()
+
+# >>> 修改开始：个人号单实例锁与重复占用标记
+user_lock_handle = None
+USER_SESSION_LOCKED = False
+
+
+def acquire_user_session_lock():
+    """个人号会话专用锁：同一台机器只允许一个进程连接个人号。
+
+    抢到锁返回 True；已被其他进程占用时返回 False，调用方不得再连接
+    个人号（同一会话被两处同时使用会被 Telegram 作废）。
+    """
+    global user_lock_handle
+
+    user_lock_handle = open(USER_LOCK_FILE, "w", encoding="utf-8")
+
+    try:
+        fcntl.flock(
+            user_lock_handle.fileno(),
+            fcntl.LOCK_EX | fcntl.LOCK_NB,
+        )
+    except BlockingIOError:
+        user_lock_handle.close()
+        user_lock_handle = None
+        return False
+
+    user_lock_handle.write(str(os.getpid()))
+    user_lock_handle.flush()
+    return True
+# <<< 修改结束
 
 # ============================================================
 # Telegram
@@ -768,6 +825,271 @@ async def get_comment_message(channel_peer, post_id, comment_id):
         source_client=user_client,
     )
     return discussion_peer, comment_message
+
+
+# >>> 修改开始：频道帖子自动转存评论区全部媒体
+
+async def resolve_discussion_peer(channel_peer, post_id):
+    """用个人号解析频道帖子关联的讨论群。
+
+    返回 (discussion_peer, anchor_message_id)：
+    anchor 是帖子在讨论群里的镜像消息 ID，评论都是对它的回复。
+    找不到讨论群时返回 (None, None)；个人号无权访问时 Telethon 会抛错，
+    由调用方把失败原因告知用户。
+    """
+    discussion = await user_client(
+        functions.messages.GetDiscussionMessageRequest(
+            peer=channel_peer,
+            msg_id=post_id,
+        )
+    )
+
+    source_entity = await user_client.get_entity(channel_peer)
+    source_peer_id = utils.get_peer_id(source_entity)
+
+    candidates = []
+    for chat in getattr(discussion, "chats", []) or []:
+        if not isinstance(chat, (types.Channel, types.Chat)):
+            continue
+        try:
+            chat_peer_id = utils.get_peer_id(chat)
+        except Exception:
+            continue
+        if chat_peer_id != source_peer_id:
+            candidates.append(chat)
+
+    # 优先选择关联的超级群组；没有 megagroup 标记时使用第一个非来源群组。
+    discussion_chat = next(
+        (
+            chat for chat in candidates
+            if isinstance(chat, types.Channel)
+            and getattr(chat, "megagroup", False)
+        ),
+        candidates[0] if candidates else None,
+    )
+
+    if discussion_chat is None:
+        return None, None
+
+    discussion_peer = utils.get_peer_id(discussion_chat)
+
+    anchor_id = None
+    for msg in getattr(discussion, "messages", []) or []:
+        try:
+            if utils.get_peer_id(msg) == discussion_peer:
+                anchor_id = msg.id
+                break
+        except Exception:
+            continue
+    if anchor_id is None:
+        messages = getattr(discussion, "messages", []) or []
+        if messages:
+            anchor_id = messages[0].id
+
+    return discussion_peer, anchor_id
+
+
+async def transfer_channel_comments(channel_peer, post_id, target, status_message=None):
+    """把频道帖子评论区（关联讨论群）里的全部媒体转存到目标频道。
+
+    只统计帖子下的一级评论；评论本身是媒体组时整组转存。
+    评论区不可读或部分失败时，通过回复状态消息把原因发给用户。
+    返回 (sent_albums, total_albums)。
+    """
+
+    async def report(text):
+        if status_message is None:
+            return
+        try:
+            await status_message.reply(text)
+        except Exception:
+            logging.exception("Failed to report comment transfer result")
+
+    if USER_SESSION_LOCKED:
+        await report(
+            "💬 评论区未处理：个人号已在另一个进程中运行，本进程未重复开启，"
+            "无法读取评论区媒体。帖子本身已按原流程转存。"
+        )
+        return 0, 0
+
+    if not ENABLE_USER_LOGIN or user_client is None:
+        await report(
+            "💬 评论区未处理：未启用个人号登录，无法读取评论区媒体。"
+            "帖子本身已按原流程转存。"
+        )
+        return 0, 0
+
+    try:
+        discussion_peer, anchor_id = await resolve_discussion_peer(
+            channel_peer,
+            post_id,
+        )
+    except Exception as e:
+        await report(
+            "💬 评论区读取失败：个人号无法访问该频道的讨论群"
+            "（可能个人号未加入讨论群）。\n"
+            f"原因：{type(e).__name__}: {e}"
+        )
+        return 0, 0
+
+    if discussion_peer is None or anchor_id is None:
+        await report(
+            "💬 评论区未处理：该帖子没有关联讨论群，或个人号无权访问。"
+            "帖子本身已按原流程转存。"
+        )
+        return 0, 0
+
+    # 收集评论区里带媒体的一级评论消息。
+    media_messages = []
+    try:
+        async for msg in user_client.iter_messages(
+            discussion_peer,
+            reply_to=anchor_id,
+        ):
+            if msg and msg.media:
+                media_messages.append(msg)
+    except Exception as e:
+        await report(
+            "💬 评论区读取失败：无法读取讨论群消息"
+            "（可能个人号未加入讨论群）。\n"
+            f"原因：{type(e).__name__}: {e}"
+        )
+        return 0, 0
+
+    if not media_messages:
+        await report("💬 评论区没有发现媒体。")
+        return 0, 0
+
+    media_messages.sort(key=lambda m: m.id)
+
+    # 展开媒体组并按消息 ID 去重。
+    albums = []
+    seen_ids = set()
+    for msg in media_messages:
+        if msg.id in seen_ids:
+            continue
+        members = await get_album_messages(
+            discussion_peer,
+            msg,
+            source_client=user_client,
+        )
+        member_ids = {m.id for m in members if m}
+        if not member_ids:
+            continue
+        seen_ids |= member_ids
+        albums.append(members)
+
+    if not albums:
+        await report("💬 评论区没有发现可转存的媒体。")
+        return 0, 0
+
+    sent = 0
+    failures = []
+    for members in albums:
+        first_id = min(m.id for m in members)
+        caption = next(
+            (
+                getattr(m, "message", None)
+                for m in members
+                if getattr(m, "message", None)
+            ),
+            None,
+        )
+
+        cached = find_cached_task(discussion_peer, first_id)
+        if cached:
+            cached_dir, cached_data, cached_files = cached
+            mark_cache_in_use(cached_dir)
+            try:
+                cached_data["miss_count"] = 0
+                cached_data["use_count"] = int(cached_data.get("use_count", 0)) + 1
+                cached_data["last_used"] = time.time()
+                _write_manifest(cached_dir, cached_data)
+                await upload_media_group(
+                    cached_files,
+                    target,
+                    caption=caption,
+                    status_message=status_message,
+                )
+                sent += 1
+            except Exception as e:
+                failures.append(f"评论 {first_id}：{type(e).__name__}: {e}")
+            finally:
+                unmark_cache_in_use(cached_dir)
+            continue
+
+        safe_peer = str(discussion_peer).replace("-", "n")
+        comment_dir = CACHE_DIR / f"task_{safe_peer}_{first_id}"
+        comment_dir.mkdir(parents=True, exist_ok=True)
+        mark_cache_in_use(comment_dir)
+        try:
+            await process_album(
+                members,
+                target,
+                comment_dir,
+                status_message=status_message,
+                source_peer=discussion_peer,
+            )
+            sent += 1
+        except Exception as e:
+            failures.append(f"评论 {first_id}：{type(e).__name__}: {e}")
+        finally:
+            unmark_cache_in_use(comment_dir)
+            # 与主任务一致：未完整登记的缓存目录立即删除，防止半成品被复用。
+            try:
+                manifest = _read_manifest(comment_dir)
+                if not manifest or not manifest.get("ready"):
+                    safe_remove(comment_dir)
+            except Exception:
+                safe_remove(comment_dir)
+
+    if failures:
+        detail = "\n".join(failures[:5])
+        await report(
+            f"💬 评论区：共 {len(albums)} 组媒体，已转发 {sent} 组，"
+            f"失败 {len(failures)} 组。\n失败原因：\n{detail}"
+        )
+    else:
+        await report(
+            f"💬 评论区：共 {len(albums)} 组媒体，已全部转发到目标频道。"
+        )
+
+    return sent, len(albums)
+
+
+async def maybe_transfer_comments(channel_peer, post_id, target, status_message=None, source_client=None):
+    """仅当来源是广播频道帖子时，自动转存其评论区媒体。
+
+    任何异常都只记日志，不影响帖子本身的转存结果。
+    返回 (sent_albums, total_albums)。
+    """
+    try:
+        entity = None
+        for candidate_client in (source_client, user_client, client):
+            if candidate_client is None:
+                continue
+            try:
+                entity = await candidate_client.get_entity(channel_peer)
+                break
+            except Exception:
+                continue
+
+        if not isinstance(entity, types.Channel):
+            return 0, 0
+        if not getattr(entity, "broadcast", False):
+            return 0, 0
+
+        return await transfer_channel_comments(
+            channel_peer,
+            post_id,
+            target,
+            status_message=status_message,
+        )
+    except Exception:
+        logging.exception("Auto comment transfer failed")
+        return 0, 0
+
+# <<< 修改结束
 
 
 async def get_album_messages(peer, linked_message, source_client=None):
@@ -2721,6 +3043,341 @@ async def process_album(messages, target, task_dir, status_message=None, source_
     return len(downloaded)
 
 # ============================================================
+# 区间批量转发（个人号原生转发：不下载、不上传，服务器内部复制）
+#
+# 仅适用于未限制转发的频道。主贴按 50 条一批打包转发，相册不拆；
+# 带评论的主贴单独转发，再把评论区媒体转发到目标频道该帖的评论区。
+# 进度存 range_state.json，/stop 后可用 /resume 断点续转。
+# ============================================================
+# >>> 修改开始：区间批量转发
+RANGE_STATE_FILE = BASE_DIR / "range_state.json"
+RANGE_BATCH_SIZE = 50
+RANGE_BATCH_INTERVAL = 2.5
+RANGE_COOLDOWN_EVERY = 1000
+RANGE_COOLDOWN_SECONDS = 30
+
+range_running = False
+range_cancel_event = asyncio.Event()
+
+
+def save_range_state(state):
+    atomic_write_json(RANGE_STATE_FILE, state)
+
+
+def load_range_state():
+    try:
+        if RANGE_STATE_FILE.exists():
+            return json.loads(
+                RANGE_STATE_FILE.read_text(encoding="utf-8")
+            )
+    except Exception:
+        logging.exception("Failed to load range state")
+    return None
+
+
+def clear_range_state():
+    try:
+        RANGE_STATE_FILE.unlink(missing_ok=True)
+    except Exception:
+        logging.exception("Failed to remove range state")
+
+
+async def safe_forward_batch(src_peer, msg_ids, dst_peer, top_msg_id=None):
+    """个人号原生批量转发一批消息。
+
+    FloodWait 时自动等待后重试同一批；其他异常整批放弃并返回 None。
+    成功返回 Telegram 的 Updates 结果。
+    """
+    if not msg_ids:
+        return None
+    while True:
+        try:
+            return await user_client(
+                functions.messages.ForwardMessagesRequest(
+                    from_peer=src_peer,
+                    id=list(msg_ids),
+                    to_peer=dst_peer,
+                    drop_author=True,
+                    top_msg_id=top_msg_id,
+                )
+            )
+        except FloodWaitError as e:
+            logging.info(
+                "Range forward FloodWait: waiting %s seconds",
+                e.seconds,
+            )
+            await asyncio.sleep(e.seconds + 5)
+        except Exception:
+            logging.exception(
+                "Range forward batch failed: %s-%s",
+                msg_ids[0],
+                msg_ids[-1],
+            )
+            return None
+
+
+def extract_forwarded_id(updates):
+    """从 ForwardMessagesRequest 的返回里取新消息 ID（目标频道里的帖子 ID）。"""
+    for upd in getattr(updates, "updates", []) or []:
+        msg = getattr(upd, "message", None)
+        if msg is not None and getattr(msg, "id", None):
+            return msg.id
+    return None
+
+
+async def fetch_comment_media_messages(src_peer, root_msg_id):
+    """读取某条帖子评论区里的全部媒体消息（只取一级评论，按 ID 正序）。
+
+    返回 (discussion_peer, [messages])；没有讨论群时 discussion_peer 为 None。
+    """
+    discussion_peer, anchor_id = await resolve_discussion_peer(
+        src_peer,
+        root_msg_id,
+    )
+    if discussion_peer is None or anchor_id is None:
+        return None, []
+
+    messages = []
+    async for msg in user_client.iter_messages(
+        discussion_peer,
+        reply_to=anchor_id,
+    ):
+        if msg and msg.media:
+            messages.append(msg)
+
+    messages.sort(key=lambda m: m.id)
+    return discussion_peer, messages
+
+
+def pack_comment_chunks(messages):
+    """把评论媒体按相册分组打包成 <= RANGE_BATCH_SIZE 的批次，相册不拆开。"""
+    units = []
+    current = []
+    current_gid = None
+    for msg in messages:
+        gid = getattr(msg, "grouped_id", None)
+        if gid and gid == current_gid:
+            current.append(msg)
+            continue
+        if current:
+            units.append(current)
+        current = [msg]
+        current_gid = gid
+    if current:
+        units.append(current)
+
+    chunks = []
+    chunk = []
+    for unit in units:
+        unit_ids = [m.id for m in unit]
+        if chunk and len(chunk) + len(unit_ids) > RANGE_BATCH_SIZE:
+            chunks.append(chunk)
+            chunk = []
+        chunk.extend(unit_ids)
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments, status_message):
+    """区间批量转发主流程。进度持续写入 RANGE_STATE_FILE，支持 /resume。"""
+    global range_running
+
+    range_cancel_event.clear()
+    range_running = True
+
+    state = {
+        "src": src_peer,
+        "dst": dst_peer,
+        "start_id": start_id,
+        "end_id": end_id,
+        "skip_comments": skip_comments,
+        "last_id": start_id - 1,
+        "done_count": 0,
+    }
+    saved = load_range_state()
+    if (
+        saved
+        and saved.get("src") == src_peer
+        and saved.get("dst") == dst_peer
+        and saved.get("start_id") == start_id
+        and saved.get("end_id") == end_id
+        and int(saved.get("last_id", start_id - 1)) >= start_id - 1
+    ):
+        state = saved
+
+    last_report = int(state.get("done_count", 0))
+    processed_since_cool = 0
+    pending_ids = []
+
+    async def flush_pending():
+        nonlocal pending_ids, processed_since_cool
+        if not pending_ids:
+            return
+        sent = await safe_forward_batch(src_peer, pending_ids, dst_peer)
+        if sent is None:
+            logging.error(
+                "Range forward batch lost: %s-%s",
+                pending_ids[0],
+                pending_ids[-1],
+            )
+        state["last_id"] = pending_ids[-1]
+        state["done_count"] = int(state.get("done_count", 0)) + len(pending_ids)
+        processed_since_cool += len(pending_ids)
+        save_range_state(state)
+        pending_ids = []
+        await asyncio.sleep(RANGE_BATCH_INTERVAL)
+        if processed_since_cool >= RANGE_COOLDOWN_EVERY:
+            processed_since_cool = 0
+            logging.info(
+                "Range forward cooldown after %s messages",
+                RANGE_COOLDOWN_EVERY,
+            )
+            await asyncio.sleep(RANGE_COOLDOWN_SECONDS)
+
+    async def forward_comments(unit_ids, sent_updates):
+        """把带评论主贴的评论区媒体转发到目标频道对应帖子的评论区。"""
+        new_post_id = extract_forwarded_id(sent_updates)
+        if new_post_id is None:
+            return
+        try:
+            disc_peer, comment_messages = await fetch_comment_media_messages(
+                src_peer,
+                unit_ids[0],
+            )
+        except Exception:
+            logging.exception("Range forward: failed to read comments")
+            return
+        if disc_peer is None or not comment_messages:
+            return
+
+        # 目标频道有讨论群时转发进评论区；没有时直接发到目标频道。
+        dest_peer = dst_peer
+        dest_top = None
+        try:
+            target_disc_peer, mirror_id = await resolve_discussion_peer(
+                dst_peer,
+                new_post_id,
+            )
+        except Exception:
+            target_disc_peer, mirror_id = None, None
+        if target_disc_peer is not None and mirror_id is not None:
+            dest_peer = target_disc_peer
+            dest_top = mirror_id
+
+        for chunk in pack_comment_chunks(comment_messages):
+            await safe_forward_batch(
+                disc_peer,
+                chunk,
+                dest_peer,
+                top_msg_id=dest_top,
+            )
+            await asyncio.sleep(RANGE_BATCH_INTERVAL)
+
+    async def handle_unit(unit):
+        nonlocal processed_since_cool
+        if not unit:
+            return
+        unit_ids = [m.id for m in unit]
+        has_replies = (
+            not skip_comments
+            and any(
+                getattr(m, "replies", None)
+                and getattr(m.replies, "replies", 0) > 0
+                for m in unit
+            )
+        )
+        if not has_replies:
+            if len(pending_ids) + len(unit_ids) > RANGE_BATCH_SIZE:
+                await flush_pending()
+            pending_ids.extend(unit_ids)
+            return
+
+        # 带评论的主贴单独转发，随后处理它的评论区。
+        await flush_pending()
+        sent = await safe_forward_batch(src_peer, unit_ids, dst_peer)
+        state["last_id"] = unit_ids[-1]
+        state["done_count"] = int(state.get("done_count", 0)) + len(unit_ids)
+        processed_since_cool += len(unit_ids)
+        save_range_state(state)
+        if sent is not None:
+            await forward_comments(unit_ids, sent)
+        await asyncio.sleep(1.5)
+
+    try:
+        iter_kwargs = {
+            "min_id": int(state["last_id"]),
+            "reverse": True,
+        }
+        if end_id is not None:
+            iter_kwargs["max_id"] = end_id + 1
+
+        cur_album = []
+        cur_gid = None
+
+        try:
+            async for msg in user_client.iter_messages(src_peer, **iter_kwargs):
+                if range_cancel_event.is_set():
+                    await flush_pending()
+                    await edit_status(
+                        status_message,
+                        "⏸ 区间转发已暂停，发送 /resume 继续。",
+                    )
+                    return
+
+                if not msg or isinstance(msg, types.MessageService):
+                    continue
+                if not msg.message and not msg.media:
+                    continue
+
+                if msg.grouped_id:
+                    if msg.grouped_id == cur_gid:
+                        cur_album.append(msg)
+                    else:
+                        if cur_album:
+                            await handle_unit(cur_album)
+                        cur_album = [msg]
+                        cur_gid = msg.grouped_id
+                else:
+                    if cur_album:
+                        await handle_unit(cur_album)
+                        cur_album = []
+                        cur_gid = None
+                    await handle_unit([msg])
+
+                if int(state.get("done_count", 0)) - last_report >= 200:
+                    last_report = int(state["done_count"])
+                    await edit_status(
+                        status_message,
+                        "🚀 区间批量转发中...\n"
+                        f"• 已转发：{state['done_count']} 条",
+                    )
+        except FloodWaitError as e:
+            save_range_state(state)
+            await edit_status(
+                status_message,
+                f"⏳ 区间转发被限流（等待 {e.seconds} 秒），进度已保存，"
+                "稍后发送 /resume 继续。",
+            )
+            return
+
+        if cur_album:
+            await handle_unit(cur_album)
+        await flush_pending()
+
+        clear_range_state()
+        await edit_status(
+            status_message,
+            "✅ 区间转发全部完成！\n"
+            f"• 总计转发：{state['done_count']} 条",
+        )
+    finally:
+        range_running = False
+
+# <<< 修改结束
+
+
+# ============================================================
 # 命令
 # ============================================================
 @client.on(events.NewMessage(pattern=r"^/start$"))
@@ -2735,20 +3392,27 @@ async def start_handler(event):
         "媒体转存 Bot\n\n"
         "直接发送 Telegram 消息链接即可转存。\n\n"
         "【控制命令】\n"
-        "/target - 设置你的目标群\n"
+        "/target - 设置你的目标频道\n"
         "/status - 查看设置\n"
         "/queue - 查看队列\n"
         "/cancel - 取消当前任务\n"
         "/cancelall - 取消你的全部任务\n"
         "/clearqueue - 清空任务队列（不删缓存）\n"
-        "/clearcache - 手动清理缓存\n\n"
+        "/clearcache - 手动清理缓存\n"
+        "/range - 区间批量转发\n"
+        "/stop - 停止区间转发\n"
+        "/resume - 继续区间转发\n\n"
         "【链接格式与高级玩法】\n"
         "🔗 默认转存（自动智能分配身份）：\n"
         "https://t.me/channel/123\n"
         "https://t.me/c/1234567890/123\n\n"
         "👤 强制提权（强制使用个人号下载）：\n"
         "在链接最后加上空格和 -r\n"
-        "https://t.me/channel/123 -r"
+        "https://t.me/channel/123 -r\n\n"
+        "🚀 区间批量转发（未限制转发的频道，个人号原生转发，不下载不上传）：\n"
+        "/range 起始链接 结束链接\n"
+        "/range 起始链接 end\n"
+        "/range 起始链接 结束链接 -m（跳过评论区）"
     )
 
 
@@ -2772,8 +3436,143 @@ async def target_handler(event):
     save_users(USERS)
 
     await event.reply(
-        f"已设置目标群：{target}"
+        f"已设置目标频道：{target}"
     )
+
+
+# >>> 修改开始：区间批量转发命令 /range /stop /resume
+@client.on(events.NewMessage(pattern=r"^/range(?:\s+(.+))?$"))
+async def range_handler(event):
+    if not is_allowed(event.sender_id):
+        return
+
+    if not ENABLE_USER_LOGIN or user_client is None:
+        await event.reply(
+            "❌ 区间转发需要先启用个人号登录（原生转发由个人号执行）。"
+        )
+        return
+
+    if USER_SESSION_LOCKED:
+        await event.reply(
+            "❌ 个人号已在另一个进程中运行，本进程未重复开启，无法执行区间转发。"
+        )
+        return
+
+    if range_running:
+        await event.reply("⚠️ 当前已有区间转发在运行，发送 /stop 可停止。")
+        return
+
+    raw = (event.pattern_match.group(1) or "").strip()
+    skip_comments = bool(re.search(r"(?<!\S)-m(?!\S)", raw))
+    tokens = [t for t in raw.split() if t != "-m"]
+
+    if len(tokens) < 2:
+        await event.reply(
+            "用法：\n"
+            "/range <起始链接> <结束链接|结束ID|end> [-m]\n"
+            "-m 表示只搬主贴、跳过评论区。"
+        )
+        return
+
+    parsed_start = parse_message_link(tokens[0])
+    if not parsed_start:
+        await event.reply("❌ 第一个参数不是有效的消息链接。")
+        return
+    src_peer, start_id = parsed_start
+
+    end_token = tokens[1].strip().lower()
+    if end_token in ("end", "all", "latest"):
+        end_id = None
+    elif end_token.isdigit():
+        end_id = int(end_token)
+    else:
+        parsed_end = parse_message_link(tokens[1])
+        if not parsed_end:
+            await event.reply("❌ 第二个参数不是有效的消息链接、数字 ID 或 end。")
+            return
+        end_id = parsed_end[1]
+
+    if end_id is not None and end_id < start_id:
+        await event.reply("❌ 结束 ID 不能小于起始 ID。")
+        return
+
+    user = get_user(event.sender_id)
+    dst_peer = user["target"]
+
+    status_message = await event.reply(
+        "🚀 开始区间批量转发\n"
+        f"• 起点：{start_id}\n"
+        f"• 终点：{end_id if end_id is not None else '最新'}\n"
+        f"• 目标：{dst_peer}\n"
+        f"• 评论区：{'跳过' if skip_comments else '一并转发'}"
+    )
+
+    asyncio.create_task(
+        run_range_forward(
+            src_peer,
+            dst_peer,
+            start_id,
+            end_id,
+            skip_comments,
+            status_message,
+        )
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^/stop$"))
+async def range_stop_handler(event):
+    if not is_allowed(event.sender_id):
+        return
+
+    if range_running:
+        range_cancel_event.set()
+        await event.reply(
+            "⏳ 正在完成当前批次后停止，进度会保存，之后可 /resume 继续。"
+        )
+    else:
+        await event.reply("当前没有正在运行的区间转发。")
+
+
+@client.on(events.NewMessage(pattern=r"^/resume$"))
+async def range_resume_handler(event):
+    if not is_allowed(event.sender_id):
+        return
+
+    if range_running:
+        await event.reply("⚠️ 当前已有区间转发在运行。")
+        return
+
+    if not ENABLE_USER_LOGIN or user_client is None:
+        await event.reply("❌ 区间转发需要先启用个人号登录。")
+        return
+
+    if USER_SESSION_LOCKED:
+        await event.reply(
+            "❌ 个人号已在另一个进程中运行，本进程未重复开启，无法执行区间转发。"
+        )
+        return
+
+    state = load_range_state()
+    if not state:
+        await event.reply("没有找到未完成的区间转发任务。")
+        return
+
+    status_message = await event.reply(
+        f"▶️ 从 {int(state.get('last_id', 0)) + 1} 继续区间转发..."
+    )
+
+    asyncio.create_task(
+        run_range_forward(
+            state["src"],
+            state["dst"],
+            int(state["start_id"]),
+            state.get("end_id"),
+            bool(state.get("skip_comments", False)),
+            status_message,
+        )
+    )
+
+# <<< 修改结束
 
 
 @client.on(events.NewMessage(pattern=r"^/status$"))
@@ -2797,7 +3596,7 @@ async def status_handler(event):
             queued += 1
 
     await event.reply(
-        f"目标群：{user['target']}\n"
+        f"目标频道：{user['target']}\n"
         f"缓存：{cache_size_gb():.2f}/{MAX_CACHE_GB} GB\n"
         f"视频分片阈值：{SPLIT_SIZE_MB} MB\n"
         f"媒体组探测范围：前后各 {GROUP_PROBE_RADIUS} 个消息 ID\n"
@@ -3136,6 +3935,22 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
         # <<< 修改结束
 
         if not linked_message.media:
+            # >>> 修改开始：帖子本身无媒体时，频道帖子仍尝试转存评论区媒体
+            if comment_id is None:
+                sent_comments, _total_comments = await maybe_transfer_comments(
+                    peer,
+                    message_id,
+                    target,
+                    status_message=status_message,
+                    source_client=source_client,
+                )
+                if sent_comments > 0:
+                    await edit_status(
+                        status_message,
+                        f"帖子本身没有媒体；评论区已转发 {sent_comments} 组媒体。"
+                    )
+                    return True
+            # <<< 修改结束
             await edit_status(
                 status_message,
                 "❌ 这个链接指向的消息没有媒体。"
@@ -3183,6 +3998,16 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
             )
             # send_album_from_handles 已经安排最终状态更新。
             # 这里不再同步编辑，避免覆盖“📦 媒体组发送完成”并阻塞下一任务。
+            # >>> 修改开始：帖子转存完成后自动转存评论区媒体
+            if comment_id is None:
+                await maybe_transfer_comments(
+                    peer,
+                    message_id,
+                    target,
+                    status_message=status_message,
+                    source_client=source_client,
+                )
+            # <<< 修改结束
             return len(messages) > 0
 
         if not ensure_cache_room(
@@ -3223,6 +4048,16 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
 
         # send_album_from_handles 已经安排最终状态更新。
         # 不再等待额外的状态编辑，队列可以立即处理下一个任务。
+        # >>> 修改开始：帖子转存完成后自动转存评论区媒体
+        if comment_id is None:
+            await maybe_transfer_comments(
+                peer,
+                message_id,
+                target,
+                status_message=status_message,
+                source_client=source_client,
+            )
+        # <<< 修改结束
         return True
 
     except asyncio.CancelledError:
@@ -3504,7 +4339,7 @@ async def register_bot_commands():
 async def generate_user_session():
     if API_ID == 12345678 or API_HASH == "PUT_YOUR_API_HASH_HERE":
         raise RuntimeError(
-            "请先在配置区填写真实 API_ID 和 API_HASH，再运行 --login-user。"
+            "请先在配置文件 /etc/tg-media-bot/config.json 中填写真实 API_ID 和 API_HASH，再运行 --login-user。"
         )
 
     login_client = TelegramClient(
@@ -3519,13 +4354,15 @@ async def generate_user_session():
         print("\n登录成功。以下是 USER_SESSION_STRING，请妥善保管：\n")
         print(session_string)
         print("\n账号：@%s（ID：%s）" % (me.username or "无用户名", me.id))
-        print("将字符串填入配置区 USER_SESSION_STRING，并设置 ENABLE_USER_LOGIN = True。")
+        print("将字符串填入 /etc/tg-media-bot/config.json 的 USER_SESSION_STRING，并把 ENABLE_USER_LOGIN 改为 true。")
     finally:
         await login_client.disconnect()
 # <<< 修改结束
 
 
 async def main():
+    global user_client, USER_SESSION_LOCKED
+
     setup_logging()
     acquire_single_instance()
     ensure_dirs()
@@ -3562,24 +4399,48 @@ async def main():
         bot_token=BOT_TOKEN
     )
 
-    # >>> 修改开始：按开关连接并验证普通用户 Session
+    # >>> 修改开始：按开关连接并验证普通用户 Session（个人号全局只连接一个）
     if ENABLE_USER_LOGIN:
         if user_client is None:
             raise RuntimeError(
                 "已启用用户登录，但 USER_SESSION_STRING 为空。"
             )
-        await user_client.connect()
-        if not await user_client.is_user_authorized():
-            await user_client.disconnect()
-            raise RuntimeError(
-                "USER_SESSION_STRING 未授权或已失效，请重新生成 Session String。"
+        if user_client.is_connected():
+            logging.info(
+                "Optional user session already connected; skip duplicate connect."
             )
-        user_me = await user_client.get_me()
-        logging.info(
-            "Optional user session enabled: user_id=%s username=%s",
-            user_me.id,
-            user_me.username or "(no username)",
-        )
+        elif not acquire_user_session_lock():
+            # 个人号已被另一个进程占用：本进程不再重复开启，避免同一会话
+            # 被两处使用导致被 Telegram 作废；机器人本体继续运行。
+            USER_SESSION_LOCKED = True
+            user_client = None
+            logging.error(
+                "个人号会话已被另一个进程占用，本进程不再重复开启个人号；"
+                "需要个人号的功能（评论区等）在本进程不可用。"
+            )
+        else:
+            try:
+                await user_client.connect()
+            except AuthKeyDuplicatedError:
+                USER_SESSION_LOCKED = True
+                user_client = None
+                logging.error(
+                    "Telegram 报告个人号会话已被其他地方使用"
+                    "（AuthKeyDuplicatedError），本进程不再重复开启个人号；"
+                    "请确认没有其他服务器或进程在用同一个会话字符串。"
+                )
+            if user_client is not None:
+                if not await user_client.is_user_authorized():
+                    await user_client.disconnect()
+                    raise RuntimeError(
+                        "USER_SESSION_STRING 未授权或已失效，请重新生成 Session String。"
+                    )
+                user_me = await user_client.get_me()
+                logging.info(
+                    "Optional user session enabled: user_id=%s username=%s",
+                    user_me.id,
+                    user_me.username or "(no username)",
+                )
     else:
         logging.info("Optional user session disabled; using bot client for source reads.")
     # <<< 修改结束

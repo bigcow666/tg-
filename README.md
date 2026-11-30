@@ -30,7 +30,7 @@ API_ID: 12345678
 API_HASH: 0123456789abcdef0123456789abcdef
 BOT_TOKEN: 1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 授权账号 User ID: 123456789,987654321
-目标群 ID: -1001234567890
+目标频道 ID: -1001234567890
 缓存大小限制 (GB): 10
 ```
 
@@ -38,11 +38,13 @@ BOT_TOKEN: 1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 ## 必填参数说明
 
+以下参数统一写在 `/etc/tg-media-bot/config.json` 中（不在代码目录里，更新代码碰不到它）：首次安装时脚本会提问并自动生成，也可把仓库里的 `config.example.json` 复制到该路径后手动填写。更新代码（git pull / 重跑安装脚本）不会覆盖它，不用重复输入；旧版写在 `telegram_media_bot.py` 里的配置会在更新时自动迁移过去。
+
 ### API_ID
 Telegram 开发者平台申请的 API ID。
 
-```python
-API_ID = 12345678
+```json
+"API_ID": 12345678
 ```
 
 获取位置：https://my.telegram.org/apps
@@ -50,25 +52,22 @@ API_ID = 12345678
 ### API_HASH
 Telegram 开发者平台申请的 API Hash。
 
-```python
-API_HASH = "0123456789abcdef0123456789abcdef"
+```json
+"API_HASH": "0123456789abcdef0123456789abcdef"
 ```
 
 ### BOT_TOKEN
 由 @BotFather 创建机器人后获取的 Token。
 
-```python
-BOT_TOKEN = "1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+```json
+"BOT_TOKEN": "1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 ```
 
 ### ALLOWED_USERS
 只允许这些 Telegram User ID 使用此机器人。
 
-```python
-ALLOWED_USERS = {
-    123456789,
-    987654321
-}
+```json
+"ALLOWED_USERS": [123456789, 987654321]
 ```
 
 如何获取自己的 User ID：
@@ -77,10 +76,10 @@ ALLOWED_USERS = {
 - 或使用 @userinfobot 查询
 
 ### DEFAULT_TARGET_CHAT_ID
-默认转存目标群 ID。
+默认转存目标频道 ID。
 
-```python
-DEFAULT_TARGET_CHAT_ID = -1001234567890
+```json
+"DEFAULT_TARGET_CHAT_ID": -1001234567890
 ```
 
 注意：
@@ -90,8 +89,8 @@ DEFAULT_TARGET_CHAT_ID = -1001234567890
 ### MAX_CACHE_GB
 缓存大小限制（单位：GB）。
 
-```python
-MAX_CACHE_GB = 10
+```json
+"MAX_CACHE_GB": 10
 ```
 
 ---
@@ -173,14 +172,14 @@ journalctl -u tg-media-bot --since today --no-pager
 
 ## 修改配置后
 
-如果需要修改 `telegram_media_bot.py` 中的参数：
+如果需要修改配置参数（在 `/etc/tg-media-bot/config.json` 中）：
 
 ```bash
 # 1. 编辑配置文件
-nano /root/tg_media_bot/telegram_media_bot.py
+nano /etc/tg-media-bot/config.json
 
 # 2. 检查语法
-/root/tg_media_bot/venv/bin/python -m py_compile /root/tg_media_bot/telegram_media_bot.py
+/root/tg_media_bot/venv/bin/python -m json.tool /etc/tg-media-bot/config.json
 
 # 3. 重启服务
 systemctl restart tg-media-bot
@@ -243,12 +242,14 @@ systemctl disable tg-media-bot
 ---
 tg登录（账号模式）（可选-用于转载评论区媒体）
 /root/tg_media_bot/venv/bin/python /root/tg_media_bot/telegram_media_bot.py --login-user
+
+启用账号模式后，发送频道帖子链接会自动读取该帖子评论区（关联讨论群）里的全部媒体，一并转存到目标频道（只处理帖子下的一级评论，评论是媒体组时整组转存）。如果个人号未加入该讨论群、无法读取评论区，机器人会单独发送一条消息说明失败原因；帖子本身不受影响，照常转存。
 ## 注意事项
 
 - ⚠️ 不要把 `API_ID` / `API_HASH` 和 `BOT_TOKEN` 混用
 - ⚠️ `ALLOWED_USERS` 必须填写正确的 Telegram User ID
-- ⚠️ 目标群必须使用数字 ID，不能使用 `@用户名`
-- ⚠️ 机器人必须加入源群和目标群
+- ⚠️ 目标频道必须使用数字 ID，不能使用 `@用户名`
+- ⚠️ 机器人必须加入源群/频道和目标频道
 - ⚠️ 如需发送媒体，必须给机器人相应权限
 - ⚠️ 修改代码后务必先检查语法，再重启服务
 
