@@ -3051,10 +3051,10 @@ async def process_album(messages, target, task_dir, status_message=None, source_
 # ============================================================
 # >>> 修改开始：区间批量转发
 RANGE_STATE_FILE = BASE_DIR / "range_state.json"
-RANGE_BATCH_SIZE = 50
-RANGE_BATCH_INTERVAL = 2.5
-RANGE_COOLDOWN_EVERY = 1000
-RANGE_COOLDOWN_SECONDS = 30
+RANGE_BATCH_SIZE = 10
+RANGE_BATCH_INTERVAL = 30
+RANGE_COOLDOWN_EVERY = 200
+RANGE_COOLDOWN_SECONDS = 180
 
 range_running = False
 range_cancel_event = asyncio.Event()
@@ -3085,7 +3085,8 @@ def clear_range_state():
 async def safe_forward_batch(src_peer, msg_ids, dst_peer, top_msg_id=None):
     """个人号原生批量转发一批消息。
 
-    FloodWait 时自动等待后重试同一批；其他异常整批放弃并返回 None。
+    FloodWait 时直接抛出，由主流程停任务、保存进度并报告，不再自动
+    等待重试，避免限流升级；其他异常整批放弃并返回 None。
     成功返回 Telegram 的 Updates 结果。
     """
     if not msg_ids:
@@ -3101,12 +3102,11 @@ async def safe_forward_batch(src_peer, msg_ids, dst_peer, top_msg_id=None):
                     top_msg_id=top_msg_id,
                 )
             )
-        except FloodWaitError as e:
-            logging.info(
-                "Range forward FloodWait: waiting %s seconds",
-                e.seconds,
+        except FloodWaitError:
+            logging.warning(
+                "Range forward FloodWait: stopping instead of waiting"
             )
-            await asyncio.sleep(e.seconds + 5)
+            raise
         except Exception:
             logging.exception(
                 "Range forward batch failed: %s-%s",
@@ -3302,7 +3302,7 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
         save_range_state(state)
         if sent is not None:
             await forward_comments(unit_ids, sent)
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(RANGE_BATCH_INTERVAL)
 
     try:
         iter_kwargs = {
