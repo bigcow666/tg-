@@ -957,7 +957,6 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         return 0, 0
 
     if not media_messages:
-        await report("💬 评论区没有发现媒体。")
         return 0, 0
 
     media_messages.sort(key=lambda m: m.id)
@@ -980,7 +979,6 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         albums.append(members)
 
     if not albums:
-        await report("💬 评论区没有发现可转存的媒体。")
         return 0, 0
 
     sent = 0
@@ -1048,10 +1046,6 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         await report(
             f"💬 评论区：共 {len(albums)} 组媒体，已转发 {sent} 组，"
             f"失败 {len(failures)} 组。\n失败原因：\n{detail}"
-        )
-    else:
-        await report(
-            f"💬 评论区：共 {len(albums)} 组媒体，已全部转发到目标频道。"
         )
 
     return sent, len(albums)
