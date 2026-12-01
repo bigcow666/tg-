@@ -62,7 +62,7 @@ ALBUM_DIAGNOSTIC_MODE = True
 GROUP_PROBE_RADIUS = 30
 
 # 同时运行的转存任务数量；超过这个数量的任务进入 FIFO 队列
-MAX_CONCURRENT_TASKS = 2
+MAX_CONCURRENT_TASKS = 1
 
 # 单个大文件的 Telegram 分块下载设置
 # 单文件 Telegram 分块下载：动态并发
