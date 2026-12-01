@@ -920,18 +920,37 @@ async def resolve_discussion_peer(channel_peer, post_id):
 
     discussion_peer = utils.get_peer_id(discussion_chat)
 
-    anchor_id = None
+    # 评论挂在镜像的第一条上：帖子是媒体组时 discussion.messages
+    # 里是整组镜像，必须取最小 ID，用别的 ID 读评论会报
+    # MsgIdInvalidError（GetRepliesRequest）。
+    anchor_msg = None
     for msg in getattr(discussion, "messages", []) or []:
         try:
             if utils.get_peer_id(msg) == discussion_peer:
-                anchor_id = msg.id
-                break
+                if anchor_msg is None or msg.id < anchor_msg.id:
+                    anchor_msg = msg
         except Exception:
             continue
-    if anchor_id is None:
+    if anchor_msg is None:
         messages = getattr(discussion, "messages", []) or []
         if messages:
-            anchor_id = messages[0].id
+            anchor_msg = min(messages, key=lambda m: m.id)
+
+    anchor_id = None
+    if anchor_msg is not None:
+        anchor_id = anchor_msg.id
+        if getattr(anchor_msg, "grouped_id", None):
+            # 返回的镜像可能只是组里的一部分，展开整组再归一到最小 ID。
+            try:
+                members = await get_album_messages(
+                    discussion_peer,
+                    anchor_msg,
+                    source_client=user_client,
+                )
+                if members:
+                    anchor_id = min(m.id for m in members)
+            except Exception:
+                pass
 
     return discussion_peer, anchor_id
 
