@@ -23,6 +23,7 @@ from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
 from telethon.errors import AuthKeyDuplicatedError
 from telethon.errors.rpcerrorlist import FileReferenceExpiredError
+from telethon.errors.rpcerrorlist import MsgIdInvalidError
 
 # ============================================================
 # 配置
@@ -829,6 +830,47 @@ async def get_comment_message(channel_peer, post_id, comment_id):
 
 # >>> 修改开始：频道帖子自动转存评论区全部媒体
 
+async def _discussion_via_album(channel_peer, post_id):
+    """链接指向媒体组里的单张时，逐个成员 ID 慢慢重试查讨论群。
+
+    评论线程只挂在媒体组的某一张上，用组里其他单张的 ID 查
+    GetDiscussionMessage 会报 MsgIdInvalidError（带 ?single 的
+    链接就是这种）。展开整组后逐个 ID 试，每次重试前停 2 秒，
+    命中即返回讨论结果；原帖不是媒体组或全部成员都失败时返回 None。
+    """
+    try:
+        message = await user_client.get_messages(channel_peer, ids=post_id)
+    except Exception:
+        return None
+    if not message or not getattr(message, "grouped_id", None):
+        return None
+    try:
+        members = await get_album_messages(
+            channel_peer,
+            message,
+            source_client=user_client,
+        )
+    except Exception:
+        return None
+    for member in sorted(members, key=lambda m: m.id):
+        if member.id == post_id:
+            continue
+        # 逐个成员试，但每次重试前停 2 秒，把请求摊开，不连着打。
+        await asyncio.sleep(2)
+        try:
+            return await user_client(
+                functions.messages.GetDiscussionMessageRequest(
+                    peer=channel_peer,
+                    msg_id=member.id,
+                )
+            )
+        except MsgIdInvalidError:
+            continue
+        except Exception:
+            return None
+    return None
+
+
 async def resolve_discussion_peer(channel_peer, post_id):
     """用个人号解析频道帖子关联的讨论群。
 
@@ -837,12 +879,17 @@ async def resolve_discussion_peer(channel_peer, post_id):
     找不到讨论群时返回 (None, None)；个人号无权访问时 Telethon 会抛错，
     由调用方把失败原因告知用户。
     """
-    discussion = await user_client(
-        functions.messages.GetDiscussionMessageRequest(
-            peer=channel_peer,
-            msg_id=post_id,
+    try:
+        discussion = await user_client(
+            functions.messages.GetDiscussionMessageRequest(
+                peer=channel_peer,
+                msg_id=post_id,
+            )
         )
-    )
+    except MsgIdInvalidError:
+        discussion = await _discussion_via_album(channel_peer, post_id)
+        if discussion is None:
+            raise
 
     source_entity = await user_client.get_entity(channel_peer)
     source_peer_id = utils.get_peer_id(source_entity)
