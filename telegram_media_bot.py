@@ -285,6 +285,32 @@ def set_job_stage(stage):
     job_id = CURRENT_JOB_ID.get()
     if job_id:
         JOB_STAGES[job_id] = stage
+
+
+JOB_COMMENT_ERRORS = {}
+
+
+def note_comment_error(text):
+    """评论区出错时暂存原因，主贴成功后记入失败列表。"""
+    job_id = CURRENT_JOB_ID.get()
+    if job_id:
+        JOB_COMMENT_ERRORS[job_id] = str(text)
+
+
+def flush_comment_failure(user_id, link):
+    """主贴已成功但评论区出过错时，把这笔评论区失败记入 FAILED_TASKS。"""
+    job_id = CURRENT_JOB_ID.get()
+    if not job_id:
+        return
+    text = JOB_COMMENT_ERRORS.pop(job_id, None)
+    if not text:
+        return
+    FAILED_TASKS.append({
+        "job_id": job_id,
+        "user_id": int(user_id),
+        "link": link,
+        "error": f"评论区失败：{text}"[:300],
+    })
 PERSISTENCE_LOCK = asyncio.Lock()
 
 
@@ -982,6 +1008,7 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
     """
 
     async def report(text):
+        note_comment_error(text)
         if status_message is None:
             return
         try:
@@ -1145,6 +1172,7 @@ async def precheck_comments(channel_peer, post_id, status_message=None, source_c
     """
 
     async def report(text):
+        note_comment_error(text)
         if status_message is None:
             return
         try:
@@ -4324,6 +4352,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
                         status_message,
                         f"帖子本身没有媒体；评论区已转发 {sent_comments} 组媒体。"
                     )
+                    flush_comment_failure(event.sender_id, link)
                     return True
             # <<< 修改结束
             await edit_status(
@@ -4396,6 +4425,8 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
                     source_client=source_client,
                 )
             # <<< 修改结束
+            if comment_id is None and with_comments:
+                flush_comment_failure(event.sender_id, link)
             return len(messages) > 0
 
         if not ensure_cache_room(
@@ -4447,6 +4478,8 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
                 source_client=source_client,
             )
         # <<< 修改结束
+        if comment_id is None and with_comments:
+            flush_comment_failure(event.sender_id, link)
         return True
 
     except asyncio.CancelledError:
@@ -4691,6 +4724,7 @@ async def transfer_worker(worker_id):
             if job.status in ("已完成", "已取消", "失败"):
                 JOB_STATUS_TEXTS.pop(job.job_id, None)
                 JOB_STAGES.pop(job.job_id, None)
+                JOB_COMMENT_ERRORS.pop(job.job_id, None)
                 JOBS.pop(job.job_id, None)
                 user_list = USER_JOBS.get(job.user_id, [])
                 if job.job_id in user_list:
