@@ -1057,6 +1057,81 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
     return sent, len(albums)
 
 
+async def precheck_comments(channel_peer, post_id, status_message=None, source_client=None):
+    """主贴传输前先判断评论区能不能转。
+
+    返回 "ok"（能转，主贴传完后照常转评论）、"blocked"（不能转，
+    原因已立即通过状态消息告知用户）、"na"（来源不是广播频道帖子，
+    没有评论区可言，静默跳过）。预检自身出意外时返回 "ok"，
+    让主贴传完后的正式转存流程自行判断和报告，不误挡评论。
+    """
+
+    async def report(text):
+        if status_message is None:
+            return
+        try:
+            await status_message.reply(text)
+        except Exception:
+            logging.exception("Failed to report comment precheck result")
+
+    try:
+        entity = None
+        for candidate_client in (source_client, user_client, client):
+            if candidate_client is None:
+                continue
+            try:
+                entity = await candidate_client.get_entity(channel_peer)
+                break
+            except Exception:
+                continue
+
+        if entity is not None:
+            if not isinstance(entity, types.Channel):
+                return "na"
+            if not getattr(entity, "broadcast", False):
+                return "na"
+    except Exception:
+        logging.exception("Comment precheck failed")
+        return "ok"
+
+    if USER_SESSION_LOCKED:
+        await report(
+            "💬 评论区未处理：个人号已在另一个进程中运行，本进程未重复开启，"
+            "无法读取评论区媒体。帖子本身照常转存。"
+        )
+        return "blocked"
+
+    if not ENABLE_USER_LOGIN or user_client is None:
+        await report(
+            "💬 评论区未处理：未启用个人号登录，无法读取评论区媒体。"
+            "帖子本身照常转存。"
+        )
+        return "blocked"
+
+    try:
+        discussion_peer, anchor_id = await resolve_discussion_peer(
+            channel_peer,
+            post_id,
+        )
+    except Exception as e:
+        await report(
+            "💬 评论区读取失败：个人号无法访问该频道的讨论群"
+            "（可能个人号未加入讨论群）。\n"
+            f"原因：{type(e).__name__}: {e}\n"
+            "帖子本身照常转存。"
+        )
+        return "blocked"
+
+    if discussion_peer is None or anchor_id is None:
+        await report(
+            "💬 评论区未处理：该帖子没有关联讨论群，或个人号无权访问。"
+            "帖子本身照常转存。"
+        )
+        return "blocked"
+
+    return "ok"
+
+
 async def maybe_transfer_comments(channel_peer, post_id, target, status_message=None, source_client=None):
     """仅当来源是广播频道帖子时，自动转存其评论区媒体。
 
@@ -4159,6 +4234,17 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
             )
             return False
 
+        # >>> 修改开始：主贴传输前先判断评论区能不能转，不行立即提示
+        comments_state = "ok"
+        if comment_id is None:
+            comments_state = await precheck_comments(
+                peer,
+                message_id,
+                status_message=status_message,
+                source_client=source_client,
+            )
+        # <<< 修改结束
+
         # 第二步：如果是媒体组，精确探测同 grouped_id 的成员
         messages = await get_album_messages(
             source_peer,
@@ -4201,7 +4287,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
             # send_album_from_handles 已经安排最终状态更新。
             # 这里不再同步编辑，避免覆盖“📦 媒体组发送完成”并阻塞下一任务。
             # >>> 修改开始：帖子转存完成后自动转存评论区媒体
-            if comment_id is None:
+            if comment_id is None and comments_state == "ok":
                 await maybe_transfer_comments(
                     peer,
                     message_id,
@@ -4251,7 +4337,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
         # send_album_from_handles 已经安排最终状态更新。
         # 不再等待额外的状态编辑，队列可以立即处理下一个任务。
         # >>> 修改开始：帖子转存完成后自动转存评论区媒体
-        if comment_id is None:
+        if comment_id is None and comments_state == "ok":
             await maybe_transfer_comments(
                 peer,
                 message_id,
