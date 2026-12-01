@@ -277,6 +277,14 @@ BATCH_CANCELLED = 0
 FAILED_TASKS = []
 JOB_STATUS_TEXTS = {}
 CURRENT_JOB_ID = ContextVar("current_job_id", default=None)
+JOB_STAGES = {}
+
+
+def set_job_stage(stage):
+    """记录当前任务进行到的环节，失败时用它标注失败原因。"""
+    job_id = CURRENT_JOB_ID.get()
+    if job_id:
+        JOB_STAGES[job_id] = stage
 PERSISTENCE_LOCK = asyncio.Lock()
 
 
@@ -955,6 +963,16 @@ async def resolve_discussion_peer(channel_peer, post_id):
     return discussion_peer, anchor_id
 
 
+def post_link_label(peer, post_id):
+    """把来源帖子拼成可点的 t.me 链接，用于失败报告里标明是哪条帖子。"""
+    if isinstance(peer, str) and peer:
+        return f"https://t.me/{peer.lstrip('@')}/{post_id}"
+    raw = str(peer)
+    if raw.startswith("-100"):
+        return f"https://t.me/c/{raw[4:]}/{post_id}"
+    return f"{peer}/{post_id}"
+
+
 async def transfer_channel_comments(channel_peer, post_id, target, status_message=None):
     """把频道帖子评论区（关联讨论群）里的全部媒体转存到目标频道。
 
@@ -967,7 +985,7 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         if status_message is None:
             return
         try:
-            await status_message.reply(text)
+            await status_message.reply(f"🔗 {post_link_label(channel_peer, post_id)}\n{text}")
         except Exception:
             logging.exception("Failed to report comment transfer result")
 
@@ -1130,7 +1148,7 @@ async def precheck_comments(channel_peer, post_id, status_message=None, source_c
         if status_message is None:
             return
         try:
-            await status_message.reply(text)
+            await status_message.reply(f"🔗 {post_link_label(channel_peer, post_id)}\n{text}")
         except Exception:
             logging.exception("Failed to report comment precheck result")
 
@@ -3095,6 +3113,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
     if not messages:
         return 0
 
+    set_job_stage("下载")
     for message in messages:
         path = await download_message(
             message,
@@ -3129,6 +3148,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
             break
 
     output_files = []
+    set_job_stage("切片")
 
     for index, (_, path) in enumerate(downloaded):
         if file_size(path) <= SPLIT_SIZE_MB * 1024 * 1024:
@@ -3165,6 +3185,8 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         "use_count": 0,
         "miss_count": 0,
     })
+
+    set_job_stage("上传")
 
     # Telegram album 每批最多 10 个媒体。
     # 大视频被切成多个 part 后，可能自然变成多个 album。
@@ -3615,6 +3637,7 @@ async def run_media_url_job(url, target, status_message):
     """下载一条媒体直链并转发到目标频道，结束后清理临时文件。"""
     job_dir = CACHE_DIR / f"url_{uuid.uuid4().hex[:12]}"
     job_dir.mkdir(parents=True, exist_ok=True)
+    stage = "下载"
     try:
         await edit_status(status_message, f"⬇️ 正在下载：\n{url}")
         if _media_url_suffix(url) in MEDIA_IMAGE_SUFFIXES:
@@ -3623,6 +3646,7 @@ async def run_media_url_job(url, target, status_message):
             media_file = await download_stream_url(url, job_dir)
 
         output_files = [media_file]
+        stage = "切片"
         if (
             is_video(media_file)
             and file_size(media_file) > SPLIT_SIZE_MB * 1024 * 1024
@@ -3633,6 +3657,7 @@ async def run_media_url_job(url, target, status_message):
                 status_message=status_message,
             )
 
+        stage = "上传"
         await upload_media_group(
             output_files,
             target,
@@ -3642,7 +3667,7 @@ async def run_media_url_job(url, target, status_message):
     except Exception as e:
         logging.exception("Media URL job failed: %s", url)
         try:
-            await edit_status(status_message, f"❌ 处理失败：{e}")
+            await edit_status(status_message, f"❌ {stage}失败：{e}")
         except Exception:
             pass
     finally:
@@ -3673,6 +3698,7 @@ async def start_handler(event):
         "/cancelall - 取消你的全部任务\n"
         "/clearqueue - 清空任务队列（不删缓存）\n"
         "/clearcache - 手动清理缓存\n"
+        "/failed - 查看失败任务\n"
         "/range - 区间批量转发\n"
         "/stop - 停止区间转发\n"
         "/resume - 继续区间转发\n\n"
@@ -3683,10 +3709,13 @@ async def start_handler(event):
         "👤 强制提权（强制使用个人号下载）：\n"
         "在链接最后加上空格和 -r\n"
         "https://t.me/channel/123 -r\n\n"
+        "💬 带评论区（默认不转评论区，需要时加参数）：\n"
+        "在链接最后加上空格和 -c，连评论区媒体一起转\n"
+        "https://t.me/channel/123 -c\n\n"
         "🚀 区间批量转发（未限制转发的频道，个人号原生转发，不下载不上传）：\n"
         "/range 起始链接 结束链接\n"
         "/range 起始链接 end\n"
-        "/range 起始链接 结束链接 -m（跳过评论区）\n\n"
+        "/range 起始链接 结束链接 -c（连评论区一并转发，不加只搬主贴）\n\n"
         "🎬 媒体直链：直接发送 m3u8 / mpd / mp4 等视频直链或图片直链，"
         "自动下载并转发（视频取最高画质、自动带封面图）"
     )
@@ -3800,14 +3829,17 @@ async def range_handler(event):
         return
 
     raw = (event.pattern_match.group(1) or "").strip()
-    skip_comments = bool(re.search(r"(?<!\S)-m(?!\S)", raw))
-    tokens = [t for t in raw.split() if t != "-m"]
+    # 评论区改为显式开启：带 -c 才一并转发，不带只搬主贴。
+    # （旧参数 -m 已移除；习惯性写上会被当无效词忽略，结果一样是跳过。）
+    flag_c = bool(re.search(r"(?<!\S)-c(?!\S)", raw))
+    skip_comments = not flag_c
+    tokens = [t for t in raw.split() if t not in ("-m", "-c")]
 
     if len(tokens) < 2:
         await event.reply(
             "用法：\n"
-            "/range <起始链接> <结束链接|结束ID|end> [-m]\n"
-            "-m 表示只搬主贴、跳过评论区。"
+            "/range <起始链接> <结束链接|结束ID|end> [-c]\n"
+            "-c 表示连评论区一并转发；不加只搬主贴。"
         )
         return
 
@@ -4121,19 +4153,22 @@ async def failed_handler(event):
         return
 
     user_id = int(event.sender_id)
-    links = [
-        item.get("link", "")
+    items = [
+        item
         for item in FAILED_TASKS
         if int(item.get("user_id", 0) or 0) == user_id and item.get("link")
     ]
 
-    if not links:
+    if not items:
         await event.reply("当前没有失败任务链接。")
         return
 
-    lines = [f"❌ 失败任务：{len(links)} 个", ""]
-    for index, link in enumerate(links, 1):
-        lines.append(f"{index}. {link}")
+    lines = [f"❌ 失败任务：{len(items)} 个", ""]
+    for index, item in enumerate(items, 1):
+        lines.append(f"{index}. {item.get('link', '')}")
+        error = str(item.get("error") or "").strip()
+        if error:
+            lines.append(f"   原因：{error}")
 
     text = "\n".join(lines)
     for start in range(0, len(text), 3800):
@@ -4189,7 +4224,8 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
 
     # >>> 修改开始：解析强制用户号标记和评论区参数
     force_user = " -r" in link
-    clean_link = link.replace(" -r", "").strip()
+    with_comments = " -c" in link
+    clean_link = link.replace(" -r", "").replace(" -c", "").strip()
     comment_id = parse_comment_id(clean_link)
     # <<< 修改结束
 
@@ -4210,6 +4246,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
                 "🔎 正在读取链接消息..."
             )
 
+        set_job_stage("定位消息")
         # >>> 修改开始：智能三级回退 + 强制指定逻辑
         source_client = None
         source_peer = None
@@ -4272,8 +4309,9 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
         # <<< 修改结束
 
         if not linked_message.media:
-            # >>> 修改开始：帖子本身无媒体时，频道帖子仍尝试转存评论区媒体
-            if comment_id is None:
+            # >>> 修改开始：帖子本身无媒体时，带 -c 的频道帖子仍尝试转存评论区媒体
+            if comment_id is None and with_comments:
+                set_job_stage("评论区")
                 sent_comments, _total_comments = await maybe_transfer_comments(
                     peer,
                     message_id,
@@ -4294,9 +4332,9 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
             )
             return False
 
-        # >>> 修改开始：主贴传输前先判断评论区能不能转，不行立即提示
-        comments_state = "ok"
-        if comment_id is None:
+        # >>> 修改开始：带 -c 才在主贴传输前判断评论区能不能转，不行立即提示
+        comments_state = "ok" if with_comments else "skip"
+        if comment_id is None and with_comments:
             comments_state = await precheck_comments(
                 peer,
                 message_id,
@@ -4305,6 +4343,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
             )
         # <<< 修改结束
 
+        set_job_stage("读取媒体组")
         # 第二步：如果是媒体组，精确探测同 grouped_id 的成员
         messages = await get_album_messages(
             source_peer,
@@ -4338,6 +4377,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
                 status_message,
                 f"♻️ 命中缓存：{len(cached_files)} 个文件\n开始上传..."
             )
+            set_job_stage("上传")
             count = await upload_media_group(
                 cached_files,
                 target,
@@ -4386,6 +4426,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
             "开始下载..."
         )
 
+        set_job_stage("下载")
         count = await process_album(
             messages,
             target,
@@ -4434,9 +4475,10 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
             "Transfer failed"
         )
 
+        stage = JOB_STAGES.get(CURRENT_JOB_ID.get()) or "处理"
         await edit_status(
             status_message,
-            f"❌ 任务失败：{type(e).__name__}: {e}\n\n详细日志：bot.log"
+            f"❌ {stage}失败：{e}\n\n详细日志：bot.log"
         )
 
         return False
@@ -4492,6 +4534,7 @@ async def link_handler(event):
     
     # 检查整条消息是否带有全局的 -r 强制指令
     global_force_user = bool(re.search(r"\b-r\b", event.raw_text))
+    global_with_comments = bool(re.search(r"\b-c\b", event.raw_text))
 
     for match in TG_LINK_RE.finditer(event.raw_text):
         link_text = match.group(0)
@@ -4506,6 +4549,9 @@ async def link_handler(event):
         if global_force_user or re.match(r"^[ \t]+-r\b", tail):
             if not normalized.endswith(" -r"):
                 normalized += " -r"
+        if global_with_comments or re.match(r"^[ \t]+-c\b", tail):
+            if not normalized.endswith(" -c"):
+                normalized += " -c"
                 
         if normalized not in seen:
             seen.add(normalized)
@@ -4631,6 +4677,7 @@ async def transfer_worker(worker_id):
                     "job_id": job.job_id,
                     "user_id": int(job.user_id),
                     "link": job.link,
+                    "error": (JOB_STATUS_TEXTS.get(job.job_id) or "").strip()[:300],
                 })
                 logging.error("Job failed: %s", job.job_id)
 
@@ -4643,6 +4690,7 @@ async def transfer_worker(worker_id):
             # 运行中/排队中必须保留在 queue.json。
             if job.status in ("已完成", "已取消", "失败"):
                 JOB_STATUS_TEXTS.pop(job.job_id, None)
+                JOB_STAGES.pop(job.job_id, None)
                 JOBS.pop(job.job_id, None)
                 user_list = USER_JOBS.get(job.user_id, [])
                 if job.job_id in user_list:
