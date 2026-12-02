@@ -16,10 +16,9 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-echo "[1/10] 从 GitHub 克隆仓库..."
-if [ -d "$APP_DIR" ]; then
-    echo "目录已存在，更新中..."
-    cd "$APP_DIR"
+echo "[1/10] 下载最新代码..."
+mkdir -p "$APP_DIR"
+cd "$APP_DIR"
     # >>> 修改开始：旧版写在代码里的配置自动迁移到 /etc 下的 config.json
     if [ -f "$APP" ] && [ ! -f "$CONFIG" ]; then
         echo "检测旧版配置，尝试迁移到 $CONFIG ..."
@@ -69,14 +68,11 @@ MIGRATE_PY
             chmod 600 "$CONFIG"
         fi
     fi
-    # 代码文件恢复为仓库版本，避免本地改过的配置挡住 git pull
-    git checkout -- telegram_media_bot.py 2>/dev/null || true
-    # <<< 修改结束
-    git pull
-else
-    git clone https://github.com/bigcow666/tg-.git "$APP_DIR"
-    cd "$APP_DIR"
-fi
+# <<< 修改结束
+# 直接下载仓库文件（不用 git）：机器人本体、安装脚本、README、配置模板
+for f in telegram_media_bot.py install_telegram_media_bot.sh README.md config.example.json; do
+    curl -fsSL -o "$APP_DIR/$f" "https://raw.githubusercontent.com/bigcow666/tg-/main/$f"
+done
 
 echo "[2/10] 更新系统软件源..."
 apt-get update
@@ -93,8 +89,7 @@ apt-get install -y \
     ca-certificates \
     curl \
     openssl \
-    wget \
-    git
+    wget
 
 echo "[4/10] 创建 Python 虚拟环境..."
 if [ ! -d "$VENV" ]; then
