@@ -9,13 +9,11 @@
 ### 一键部署
 
 ```bash
-git clone https://github.com/bigcow666/tg-.git /root/tg_media_bot
-cd /root/tg_media_bot
-sudo bash install_telegram_media_bot.sh
+curl -fsSL https://raw.githubusercontent.com/bigcow666/tg-/main/install_telegram_media_bot.sh | sudo bash
 ```
 
 脚本会自动执行：
-- ✅ GitHub 克隆（如果目录已存在则更新）
+- ✅ 下载最新代码（直接下载，不用 git；目录已存在则覆盖更新代码文件）
 - ✅ 系统依赖安装
 - ✅ Python 虚拟环境创建
 - ✅ Python 依赖安装
@@ -38,7 +36,7 @@ BOT_TOKEN: 1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 ## 必填参数说明
 
-以下参数统一写在 `/etc/tg-media-bot/config.json` 中（不在代码目录里，更新代码碰不到它）：首次安装时脚本会提问并自动生成，也可把仓库里的 `config.example.json` 复制到该路径后手动填写。更新代码（git pull / 重跑安装脚本）不会覆盖它，不用重复输入；旧版写在 `telegram_media_bot.py` 里的配置会在更新时自动迁移过去。
+以下参数统一写在 `/etc/tg-media-bot/config.json` 中（不在代码目录里，更新代码碰不到它）：首次安装时脚本会提问并自动生成，也可把仓库里的 `config.example.json` 复制到该路径后手动填写。更新代码（重跑安装脚本）不会覆盖它，不用重复输入；旧版写在 `telegram_media_bot.py` 里的配置会在更新时自动迁移过去。
 
 ### API_ID
 Telegram 开发者平台申请的 API ID。
