@@ -2980,7 +2980,6 @@ async def upload_media_group(
     target,
     caption=None,
     status_message=None,
-    display_names=None,
 ):
     """
     阶段 1：逐个上传文件，并【立即】将其固化为 Telegram 媒体对象，防止服务器静默回收。
@@ -3006,10 +3005,6 @@ async def upload_media_group(
         # 2. 拿到句柄后，立刻调用 UploadMediaRequest 固化
         path = Path(file_path)
         suffix = path.suffix.lower()
-        # -n 指定名只改 Telegram 展示文件名，不动磁盘上的缓存文件。
-        display_name = path.name
-        if display_names and index - 1 < len(display_names):
-            display_name = display_names[index - 1]
 
         if status_message:
             try:
@@ -3027,7 +3022,7 @@ async def upload_media_group(
             elif suffix in (".mp4", ".m4v", ".mov", ".webm"):
                 duration, width, height = await _get_video_metadata(path)
                 attributes = [
-                    types.DocumentAttributeFilename(file_name=display_name),
+                    types.DocumentAttributeFilename(file_name=path.name),
                     types.DocumentAttributeVideo(
                         duration=duration,
                         w=width,
@@ -3062,7 +3057,7 @@ async def upload_media_group(
                 uploaded = types.InputMediaUploadedDocument(
                     file=handle,
                     mime_type="application/octet-stream",
-                    attributes=[types.DocumentAttributeFilename(file_name=display_name)],
+                    attributes=[types.DocumentAttributeFilename(file_name=path.name)],
                     force_file=True,
                 )
                 uploaded_result = await client(functions.messages.UploadMediaRequest(peer=entity, media=uploaded))
@@ -3143,31 +3138,18 @@ async def upload_media_group(
 # ============================================================
 # 媒体组处理
 # ============================================================
-def _custom_display_stems(downloaded, custom_name):
-    """按 -n 规则为一组下载文件生成展示名主干（不含后缀）。
+def _caption_with_name(caption, custom_name):
+    """把 -n 指定的名字写进文字说明（caption）。
 
-    有原始文件名时在原名后附加指定名；无原始名时直接用指定名；
-    组内重名依次加 _2、_3。返回与 downloaded 等长的列表，
-    无法生成名字的位置为 None（该文件保持原名）。
+    照片没有文件名可改，说明是唯一所有媒体都有的位置：单张、单个
+    视频/文件、媒体组都适用。原说明为空时直接用该名；不为空时在
+    末尾另起一行附加。总长截到 1024 字（Telegram 说明上限）。
     """
-    stems = []
-    used = {}
-    for message, path in downloaded:
-        raw = getattr(getattr(message, "file", None), "name", None)
-        raw_stem = Path(str(raw)).stem if raw else ""
-        if raw_stem:
-            stem = _sanitize_filename(raw_stem + custom_name)
-        else:
-            stem = _sanitize_filename(custom_name)
-        if not stem:
-            stems.append(None)
-            continue
-        count = used.get(stem, 0)
-        used[stem] = count + 1
-        if count:
-            stem = f"{stem}_{count + 1}"
-        stems.append(stem)
-    return stems
+    if not custom_name:
+        return caption
+    if caption:
+        return f"{caption}\n{custom_name}"[:1024]
+    return custom_name[:1024]
 
 
 async def process_album(messages, target, task_dir, status_message=None, source_peer=None, custom_name=None):
@@ -3218,21 +3200,14 @@ async def process_album(messages, target, task_dir, status_message=None, source_
             caption = text
             break
 
-    display_stems = (
-        _custom_display_stems(downloaded, custom_name) if custom_name else None
-    )
+    caption = _caption_with_name(caption, custom_name)
+
     output_files = []
-    display_names = []
     set_job_stage("切片")
 
     for index, (_, path) in enumerate(downloaded):
-        stem = display_stems[index] if display_stems else None
         if file_size(path) <= SPLIT_SIZE_MB * 1024 * 1024:
             output_files.append(path)
-            if display_stems is not None:
-                display_names.append(
-                    f"{stem}{Path(path).suffix}" if stem else Path(path).name
-                )
             continue
 
         if not is_video(path):
@@ -3250,12 +3225,6 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         )
 
         output_files.extend(parts)
-        if display_stems is not None:
-            for part_no, part_path in enumerate(parts, 1):
-                display_names.append(
-                    f"{stem}.part{part_no:03d}.mp4"
-                    if stem else Path(part_path).name
-                )
 
     # 下载/切片全部完成后立即登记为“可复用缓存”。
     # 即使后面的上传被取消，这些完整文件也会保留，下一次任务可直接复用。
@@ -3281,7 +3250,6 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         target,
         caption=caption,
         status_message=status_message,
-        display_names=display_names if display_stems is not None else None,
     )
 
     return len(downloaded)
@@ -3649,7 +3617,7 @@ MEDIA_URL_RE = re.compile(
 )
 MEDIA_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
 YTDLP_FORMATS = ("bv*+ba/best", "best")
-from urllib.parse import unquote, urljoin
+from urllib.parse import urljoin
 
 
 def extract_media_urls(text):
@@ -3911,33 +3879,6 @@ async def download_stream_url(url, dest_dir):
     raise RuntimeError("yt-dlp 下载失败：" + last_error[-300:])
 
 
-def _sanitize_filename(name):
-    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", name or "").strip().strip(".")
-    return cleaned[:120]
-
-
-def _named_media_file(media_file, url, custom_name):
-    """按 -n 指定的名字重命名下载好的文件并返回新路径。
-
-    流链接（m3u8/mpd）本身没有文件名，直接用指定名；文件直链已有
-    文件名时，把指定名附加在原名后面。未指定名字时原样返回。
-    """
-    if not custom_name:
-        return media_file
-    media_file = Path(media_file)
-    url_stem = Path(unquote(url.split("?", 1)[0])).stem
-    if _media_url_suffix(url) in (".m3u8", ".mpd") or not url_stem:
-        new_stem = _sanitize_filename(custom_name)
-    else:
-        new_stem = _sanitize_filename(url_stem + custom_name)
-    if not new_stem:
-        return media_file
-    dest = media_file.with_name(new_stem + media_file.suffix)
-    if dest != media_file:
-        media_file.rename(dest)
-    return dest
-
-
 async def run_media_url_job(url, target, status_message, custom_name=None):
     """下载一条媒体直链并转发到目标频道，结束后清理临时文件。"""
     job_dir = CACHE_DIR / f"url_{uuid.uuid4().hex[:12]}"
@@ -3950,7 +3891,6 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
         else:
             media_file = await download_stream_url(url, job_dir)
 
-        media_file = _named_media_file(media_file, url, custom_name)
         output_files = [media_file]
         stage = "切片"
         if (
@@ -3967,6 +3907,7 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
         await upload_media_group(
             output_files,
             target,
+            caption=_caption_with_name(None, custom_name),
             status_message=status_message,
         )
         await edit_status(status_message, "✅ 转发完成")
@@ -4021,16 +3962,16 @@ async def start_handler(event):
         "在链接最后加上空格和 -c，连评论区媒体一起转\n"
         "https://t.me/channel/123 -c\n\n"
         "🏷 手动命名（TG 链接与媒体直链通用，/range 不用）：\n"
-        "在链接最后加上空格和 -n 名字\n"
+        "在链接最后加上空格和 -n 名字，名字写进文字说明\n"
         "https://t.me/channel/123 -n 我的视频\n"
-        "有原始文件名的在原名后附加，没有的直接用该名\n\n"
+        "原帖没说明就用该名当说明，有说明在末尾另起一行附加\n\n"
         "🚀 区间批量转发（未限制转发的频道，个人号原生转发，不下载不上传）：\n"
         "/range 起始链接 结束链接\n"
         "/range 起始链接 end\n"
         "/range 起始链接 结束链接 -c（连评论区一并转发，不加只搬主贴）\n\n"
         "🎬 媒体直链：直接发送 m3u8 / mpd / mp4 等视频直链或图片直链，"
         "自动下载并转发（视频取最高画质、自动带封面图）\n"
-        "链接后加 -n 名字 可手动命名：流链接直接用该名，文件直链在原名后附加"
+        "链接后加 -n 名字 可手动命名：名字写进转发内容的文字说明"
     )
 
 
@@ -4692,25 +4633,14 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
                 f"♻️ 命中缓存：{len(cached_files)} 个文件\n开始上传..."
             )
             set_job_stage("上传")
-            cached_display_names = None
-            if custom_name and len(cached_files) == len(messages):
-                cached_stems = _custom_display_stems(
-                    list(zip(
-                        sorted(messages, key=lambda m: m.id),
-                        cached_files,
-                    )),
-                    custom_name,
-                )
-                cached_display_names = [
-                    f"{stem}{Path(one_file).suffix}" if stem else Path(one_file).name
-                    for stem, one_file in zip(cached_stems, cached_files)
-                ]
             count = await upload_media_group(
                 cached_files,
                 target,
-                caption=next((getattr(m, "message", None) for m in messages if getattr(m, "message", None)), None),
+                caption=_caption_with_name(
+                    next((getattr(m, "message", None) for m in messages if getattr(m, "message", None)), None),
+                    custom_name,
+                ),
                 status_message=status_message,
-                display_names=cached_display_names,
             )
             # send_album_from_handles 已经安排最终状态更新。
             # 这里不再同步编辑，避免覆盖“📦 媒体组发送完成”并阻塞下一任务。
