@@ -166,9 +166,30 @@ journalctl -u tg-media-bot -n 100 --no-pager
 journalctl -u tg-media-bot --since today --no-pager
 ```
 
+### 卸载
+
+```bash
+# 停止并取消开机自启
+systemctl stop tg-media-bot
+systemctl disable tg-media-bot
+
+# 删除服务文件并重载
+rm /etc/systemd/system/tg-media-bot.service
+systemctl daemon-reload
+
+# 删除程序目录
+rm -rf /root/tg_media_bot
+
+#（可选）备份配置后再删：配置里含 token 和个人号 session，删了重装要重新填
+cp /etc/tg-media-bot/config.json /root/config-backup.json
+rm -rf /etc/tg-media-bot
+```
+
+系统依赖（ffmpeg、curl、openssl 等）是系统共用工具，不要卸载。
+
 ---
 
-## 修改配置后
+## 修改配置
 
 如果需要修改配置参数（在 `/etc/tg-media-bot/config.json` 中）：
 
