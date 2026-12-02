@@ -1,4 +1,5 @@
 import asyncio
+import importlib.util
 import fcntl
 from dataclasses import dataclass, field
 import json
@@ -3663,11 +3664,14 @@ HLS_UA = (
 
 
 async def _run_media_cmd(cmd):
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        return 127, f"命令不存在：{cmd[0]}"
     _, stderr = await proc.communicate()
     return proc.returncode, stderr.decode("utf-8", errors="ignore").strip()
 
@@ -3873,6 +3877,11 @@ async def _download_hls_segments(media_url, text, dest_dir):
                 "-in", str(part_path), "-out", str(dec_path),
             ])
             if code != 0 or not dec_path.exists() or dec_path.stat().st_size == 0:
+                if "命令不存在" in err:
+                    raise RuntimeError(
+                        "服务器缺少 openssl 命令，无法解密加密分片"
+                        "（请先 apt install -y openssl）"
+                    )
                 raise RuntimeError(
                     f"分片解密失败（第 {index + 1}/{len(part_urls)} 个）：{err[-150:]}"
                 )
@@ -5170,10 +5179,32 @@ async def generate_user_session():
 # <<< 修改结束
 
 
+def check_external_tools():
+    """启动自检：媒体下载依赖的外部命令缺失时在日志里写明影响。
+
+    ffmpeg/ffprobe/curl 缺失会影响全部直链下载；openssl 仅在
+    AES-128 加密 m3u8 走逐分片回退时才用到；yt-dlp 仅 mpd 与
+    单文件直链用到。缺失不阻止机器人启动，只打警告。
+    """
+    tools = {
+        "ffmpeg": "直链下载与视频切片",
+        "ffprobe": "读取视频时长/尺寸",
+        "curl": "直链与 HLS 分片下载",
+        "openssl": "AES-128 加密 m3u8 的分片解密",
+    }
+    for name, usage in tools.items():
+        if shutil.which(name) is None:
+            logging.warning("外部命令缺失：%s（影响：%s）", name, usage)
+    # yt-dlp 是以当前 Python 的模块方式调用的（-m yt_dlp），查模块而非命令
+    if importlib.util.find_spec("yt_dlp") is None:
+        logging.warning("外部命令缺失：yt-dlp 模块（影响：mpd 与单文件直链下载）")
+
+
 async def main():
     global user_client, USER_SESSION_LOCKED
 
     setup_logging()
+    check_external_tools()
     acquire_single_instance()
     ensure_dirs()
 
