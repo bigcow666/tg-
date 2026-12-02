@@ -120,6 +120,7 @@ import cryptg
 import PIL
 import hachoir
 import aiohttp
+import yt_dlp
 
 print("Python   :", sys.version.split()[0])
 print("Telethon :", telethon.__version__)
@@ -127,10 +128,13 @@ print("cryptg   : OK")
 print("Pillow   :", PIL.__version__)
 print("hachoir  : OK")
 print("aiohttp  :", aiohttp.__version__)
+print("yt-dlp   :", yt_dlp.version.__version__)
 PY
 
 ffmpeg -version | head -n 1
 ffprobe -version | head -n 1
+curl --version | head -n 1
+openssl version
 
 echo "[7/10] 交互式配置机器人参数..."
 SKIP_CONFIG=0
