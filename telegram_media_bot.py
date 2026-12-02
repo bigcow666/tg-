@@ -3735,7 +3735,12 @@ async def _ffmpeg_copy_to_mp4(source, dest, user_agent=False):
     for use_bsf in (True, False):
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         if user_agent:
-            cmd += ["-user_agent", HLS_UA]
+            cmd += [
+                "-user_agent", HLS_UA,
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+            ]
         cmd += ["-i", str(source), "-c", "copy"]
         if use_bsf:
             cmd += ["-bsf:a", "aac_adtstoasc"]
@@ -3745,6 +3750,64 @@ async def _ffmpeg_copy_to_mp4(source, dest, user_agent=False):
             return True
         dest.unlink(missing_ok=True)
     return False
+
+
+def _hls_segment_keys(text, base_url, segment_count):
+    """逐分片扫描 EXT-X-KEY，返回与分片等长的密钥表。
+
+    每项为 None（不加密）或 (密钥 URL, IV 十六进制字符串)。
+    EXT-X-KEY 没写 IV 时，按 HLS 规范用媒体序列号+分片序号作 IV。
+    扫描结果与分片数对不上时整体返回全 None，宁可不解密也不错位。
+    """
+    keys = []
+    current = None
+    media_sequence = 0
+    seg_index = 0
+    pending_variant = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            pending_variant = True
+            continue
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            try:
+                media_sequence = int(line.split(":", 1)[1].split(",", 1)[0])
+            except (ValueError, IndexError):
+                pass
+            continue
+        if line.startswith("#EXT-X-KEY:"):
+            if "METHOD=NONE" in line:
+                current = None
+                continue
+            uri_match = re.search(r'URI="([^"]+)"', line)
+            if "METHOD=AES-128" not in line or not uri_match:
+                # SAMPLE-AES 等其它加密方式处理不了，标记为不可解密
+                current = ("unsupported", "")
+                continue
+            iv_match = re.search(r"IV=0x([0-9A-Fa-f]+)", line)
+            iv_hex = iv_match.group(1).lower().zfill(32) if iv_match else None
+            current = (urljoin(base_url, uri_match.group(1)), iv_hex)
+            continue
+        if line.startswith("#"):
+            continue
+        if pending_variant:
+            pending_variant = False
+            continue
+        if current is None:
+            keys.append(None)
+        elif current[0] == "unsupported":
+            keys.append(current)
+        else:
+            key_url, iv_hex = current
+            if iv_hex is None:
+                iv_hex = format(media_sequence + seg_index, "032x")
+            keys.append((key_url, iv_hex))
+        seg_index += 1
+    if len(keys) != segment_count:
+        return [None] * segment_count
+    return keys
 
 
 async def _download_hls_segments(media_url, text, dest_dir):
@@ -3760,18 +3823,60 @@ async def _download_hls_segments(media_url, text, dest_dir):
 
     seg_dir = dest_dir / "segs"
     seg_dir.mkdir(parents=True, exist_ok=True)
+    seg_keys = _hls_segment_keys(text, media_url, len(segments))
     part_urls = ([map_uri] if map_uri else []) + segments
+    part_keys = ([None] if map_uri else []) + seg_keys
+    key_hex_cache = {}
+
+    async def fetch_key_hex(key_url):
+        if key_url in key_hex_cache:
+            return key_hex_cache[key_url]
+        key_path = seg_dir / f"key_{len(key_hex_cache)}.bin"
+        code, err = await _run_media_cmd([
+            "curl", "-fsSL", "--retry", "3", "--retry-all-errors",
+            "--retry-delay", "2", "-A", HLS_UA,
+            "-o", str(key_path), key_url,
+        ])
+        if code != 0 or not key_path.exists() or key_path.stat().st_size != 16:
+            raise RuntimeError(f"解密密钥下载失败：{err[-150:]}")
+        key_hex = key_path.read_bytes().hex()
+        key_hex_cache[key_url] = key_hex
+        return key_hex
+
     part_files = []
     for index, part_url in enumerate(part_urls):
         part_path = seg_dir / f"part{index:05d}"
-        code, err = await _run_media_cmd([
-            "curl", "-fsSL", "--retry", "3", "-A", HLS_UA,
-            "-o", str(part_path), part_url,
-        ])
+        code, err = 1, ""
+        for attempt in range(4):
+            code, err = await _run_media_cmd([
+                "curl", "-fsSL", "--retry", "3", "--retry-all-errors",
+                "--retry-delay", "2", "-A", HLS_UA,
+                "-o", str(part_path), part_url,
+            ])
+            if code == 0 and part_path.exists() and part_path.stat().st_size > 0:
+                break
+            if attempt < 3:
+                await asyncio.sleep((2, 5, 10)[attempt])
         if code != 0 or not part_path.exists() or part_path.stat().st_size == 0:
             raise RuntimeError(
                 f"分片下载失败（第 {index + 1}/{len(part_urls)} 个）：{err[-150:]}"
             )
+        key_info = part_keys[index]
+        if key_info is not None:
+            if key_info[0] == "unsupported":
+                raise RuntimeError("该视频用了不支持的加密方式（非 AES-128）")
+            key_hex = await fetch_key_hex(key_info[0])
+            dec_path = seg_dir / f"part{index:05d}.dec"
+            code, err = await _run_media_cmd([
+                "openssl", "enc", "-d", "-aes-128-cbc",
+                "-K", key_hex, "-iv", key_info[1],
+                "-in", str(part_path), "-out", str(dec_path),
+            ])
+            if code != 0 or not dec_path.exists() or dec_path.stat().st_size == 0:
+                raise RuntimeError(
+                    f"分片解密失败（第 {index + 1}/{len(part_urls)} 个）：{err[-150:]}"
+                )
+            dec_path.replace(part_path)
         part_files.append(part_path)
 
     dest = dest_dir / "media.mp4"
@@ -3822,7 +3927,11 @@ async def _download_m3u8(url, dest_dir):
     except Exception:
         logging.warning("读取 m3u8 播放列表失败，直接尝试 ffmpeg 拉流：%s", url)
 
-    if await _ffmpeg_copy_to_mp4(url, dest, user_agent=True):
+    pulled = await _ffmpeg_copy_to_mp4(url, dest, user_agent=True)
+    if not pulled:
+        await asyncio.sleep(5)
+        pulled = await _ffmpeg_copy_to_mp4(url, dest, user_agent=True)
+    if pulled:
         if total <= 0:
             return dest
         duration, _w, _h = await _get_video_metadata(dest)
