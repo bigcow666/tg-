@@ -92,6 +92,7 @@ apt-get install -y \
     ffmpeg \
     ca-certificates \
     curl \
+    openssl \
     wget \
     git
 
