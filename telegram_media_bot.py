@@ -250,6 +250,8 @@ class TransferJob:
     status_message: object = None
     cache_dir: str | None = None
     cancelled: bool = False
+    kind: str = "tg"
+    custom_name: str | None = None
 
 JOB_QUEUE = asyncio.Queue()
 JOBS = {}
@@ -344,6 +346,8 @@ def serialize_job(job):
         "status": job.status,
         "cache_dir": job.cache_dir,
         "cancelled": bool(job.cancelled),
+        "kind": job.kind,
+        "custom_name": job.custom_name,
     }
 
 
@@ -411,7 +415,12 @@ def load_persistent_queue():
             if not job_id or job_id in seen_job_ids:
                 continue
             link = str(item["link"]).strip()
-            if not parse_message_link(link):
+            kind = str(item.get("kind") or "tg")
+            if kind == "media":
+                if not extract_media_urls(link):
+                    logging.warning("Skipping invalid persisted media job: %s", link)
+                    continue
+            elif not parse_message_link(link):
                 logging.warning("Skipping invalid persisted job link: %s", link)
                 continue
             seen_job_ids.add(job_id)
@@ -424,6 +433,8 @@ def load_persistent_queue():
                 status="排队中",
                 cache_dir=item.get("cache_dir"),
                 cancelled=False,
+                kind=kind,
+                custom_name=item.get("custom_name") or None,
             )
             restored.append(job)
         except Exception:
@@ -2969,6 +2980,7 @@ async def upload_media_group(
     target,
     caption=None,
     status_message=None,
+    display_names=None,
 ):
     """
     阶段 1：逐个上传文件，并【立即】将其固化为 Telegram 媒体对象，防止服务器静默回收。
@@ -2994,6 +3006,10 @@ async def upload_media_group(
         # 2. 拿到句柄后，立刻调用 UploadMediaRequest 固化
         path = Path(file_path)
         suffix = path.suffix.lower()
+        # -n 指定名只改 Telegram 展示文件名，不动磁盘上的缓存文件。
+        display_name = path.name
+        if display_names and index - 1 < len(display_names):
+            display_name = display_names[index - 1]
 
         if status_message:
             try:
@@ -3011,7 +3027,7 @@ async def upload_media_group(
             elif suffix in (".mp4", ".m4v", ".mov", ".webm"):
                 duration, width, height = await _get_video_metadata(path)
                 attributes = [
-                    types.DocumentAttributeFilename(file_name=path.name),
+                    types.DocumentAttributeFilename(file_name=display_name),
                     types.DocumentAttributeVideo(
                         duration=duration,
                         w=width,
@@ -3046,7 +3062,7 @@ async def upload_media_group(
                 uploaded = types.InputMediaUploadedDocument(
                     file=handle,
                     mime_type="application/octet-stream",
-                    attributes=[types.DocumentAttributeFilename(file_name=path.name)],
+                    attributes=[types.DocumentAttributeFilename(file_name=display_name)],
                     force_file=True,
                 )
                 uploaded_result = await client(functions.messages.UploadMediaRequest(peer=entity, media=uploaded))
@@ -3127,7 +3143,34 @@ async def upload_media_group(
 # ============================================================
 # 媒体组处理
 # ============================================================
-async def process_album(messages, target, task_dir, status_message=None, source_peer=None):
+def _custom_display_stems(downloaded, custom_name):
+    """按 -n 规则为一组下载文件生成展示名主干（不含后缀）。
+
+    有原始文件名时在原名后附加指定名；无原始名时直接用指定名；
+    组内重名依次加 _2、_3。返回与 downloaded 等长的列表，
+    无法生成名字的位置为 None（该文件保持原名）。
+    """
+    stems = []
+    used = {}
+    for message, path in downloaded:
+        raw = getattr(getattr(message, "file", None), "name", None)
+        raw_stem = Path(str(raw)).stem if raw else ""
+        if raw_stem:
+            stem = _sanitize_filename(raw_stem + custom_name)
+        else:
+            stem = _sanitize_filename(custom_name)
+        if not stem:
+            stems.append(None)
+            continue
+        count = used.get(stem, 0)
+        used[stem] = count + 1
+        if count:
+            stem = f"{stem}_{count + 1}"
+        stems.append(stem)
+    return stems
+
+
+async def process_album(messages, target, task_dir, status_message=None, source_peer=None, custom_name=None):
     task_dir = Path(task_dir)
     task_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3175,12 +3218,21 @@ async def process_album(messages, target, task_dir, status_message=None, source_
             caption = text
             break
 
+    display_stems = (
+        _custom_display_stems(downloaded, custom_name) if custom_name else None
+    )
     output_files = []
+    display_names = []
     set_job_stage("切片")
 
     for index, (_, path) in enumerate(downloaded):
+        stem = display_stems[index] if display_stems else None
         if file_size(path) <= SPLIT_SIZE_MB * 1024 * 1024:
             output_files.append(path)
+            if display_stems is not None:
+                display_names.append(
+                    f"{stem}{Path(path).suffix}" if stem else Path(path).name
+                )
             continue
 
         if not is_video(path):
@@ -3198,6 +3250,12 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         )
 
         output_files.extend(parts)
+        if display_stems is not None:
+            for part_no, part_path in enumerate(parts, 1):
+                display_names.append(
+                    f"{stem}.part{part_no:03d}.mp4"
+                    if stem else Path(part_path).name
+                )
 
     # 下载/切片全部完成后立即登记为“可复用缓存”。
     # 即使后面的上传被取消，这些完整文件也会保留，下一次任务可直接复用。
@@ -3223,6 +3281,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         target,
         caption=caption,
         status_message=status_message,
+        display_names=display_names if display_stems is not None else None,
     )
 
     return len(downloaded)
@@ -3578,9 +3637,10 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
 # ============================================================
 # 媒体直链下载转发（m3u8 / mpd / 视频直链 / 图片直链）
 #
-# 收到媒体直链后：流媒体与视频直链用 yt-dlp 下载最高画质并合并为
-# mp4，图片直链直接下载，最后走 upload_media_group 发到目标频道
-# （视频自动带封面图，超过 SPLIT_SIZE_MB 的视频自动切片）。
+# 收到媒体直链后：m3u8 用 ffmpeg 整体拉流（失败时逐分片拼接），mpd
+# 与视频文件直链用 yt-dlp 下载最高画质并合并为 mp4，图片直链直接
+# 下载，最后走 upload_media_group 发到目标频道（视频自动带封面图，
+# 超过 SPLIT_SIZE_MB 的视频自动切片）。链接后加 -n 名字可手动命名。
 # ============================================================
 # >>> 修改开始：媒体直链下载转发
 MEDIA_URL_RE = re.compile(
@@ -3589,6 +3649,7 @@ MEDIA_URL_RE = re.compile(
 )
 MEDIA_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
 YTDLP_FORMATS = ("bv*+ba/best", "best")
+from urllib.parse import unquote, urljoin
 
 
 def extract_media_urls(text):
@@ -3627,9 +3688,198 @@ async def download_image_url(url, dest_dir):
     return dest
 
 
-async def download_stream_url(url, dest_dir):
-    """流媒体/视频直链：用 yt-dlp 下载最高画质，合并/转封装为 mp4。"""
+HLS_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+async def _run_media_cmd(cmd):
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    return proc.returncode, stderr.decode("utf-8", errors="ignore").strip()
+
+
+async def _fetch_playlist_text(url):
+    proc = await asyncio.create_subprocess_exec(
+        "curl", "-fsSL", "-A", HLS_UA, url,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "播放列表获取失败："
+            + stderr.decode("utf-8", errors="ignore").strip()[-200:]
+        )
+    return stdout.decode("utf-8", errors="ignore")
+
+
+def _parse_hls_playlist(text, base_url):
+    """解析 m3u8 文本，返回 (variants, segments, map_uri, total_seconds)。
+
+    variants 是 [(bandwidth, url)]（主播放列表才有）；segments 是媒体
+    播放列表的分片 URL（已按 base_url 补全）；map_uri 是 fMP4 的
+    EXT-X-MAP 初始化分片；total_seconds 是 EXTINF 标注的总时长。
+    """
+    variants = []
+    segments = []
+    map_uri = None
+    total = 0.0
+    pending_bandwidth = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            match = re.search(r"BANDWIDTH=(\d+)", line)
+            pending_bandwidth = int(match.group(1)) if match else 0
+            continue
+        if line.startswith("#EXT-X-MAP:"):
+            match = re.search(r'URI="([^"]+)"', line)
+            if match:
+                map_uri = urljoin(base_url, match.group(1))
+            continue
+        if line.startswith("#EXTINF:"):
+            try:
+                total += float(line.split(":", 1)[1].split(",", 1)[0])
+            except (ValueError, IndexError):
+                pass
+            continue
+        if line.startswith("#"):
+            continue
+        full_url = urljoin(base_url, line)
+        if pending_bandwidth is not None:
+            variants.append((pending_bandwidth, full_url))
+            pending_bandwidth = None
+        else:
+            segments.append(full_url)
+    return variants, segments, map_uri, total
+
+
+async def _ffmpeg_copy_to_mp4(source, dest, user_agent=False):
+    """ffmpeg -c copy 转封装为 mp4：先带 aac_adtstoasc 试，失败去掉再试。"""
+    dest = Path(dest)
+    for use_bsf in (True, False):
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        if user_agent:
+            cmd += ["-user_agent", HLS_UA]
+        cmd += ["-i", str(source), "-c", "copy"]
+        if use_bsf:
+            cmd += ["-bsf:a", "aac_adtstoasc"]
+        cmd += [str(dest)]
+        code, _err = await _run_media_cmd(cmd)
+        if code == 0 and dest.exists() and dest.stat().st_size > 0:
+            return True
+        dest.unlink(missing_ok=True)
+    return False
+
+
+async def _download_hls_segments(media_url, text, dest_dir):
+    """逐分片下载 m3u8 并拼接为 media.mp4（ffmpeg 直拉失败时的回退）。"""
     dest_dir = Path(dest_dir)
+    variants, segments, map_uri, _total = _parse_hls_playlist(text, media_url)
+    if variants:
+        media_url = max(variants, key=lambda item: item[0])[1]
+        text = await _fetch_playlist_text(media_url)
+        _v, segments, map_uri, _total = _parse_hls_playlist(text, media_url)
+    if not segments:
+        raise RuntimeError("播放列表里没有可下载的分片")
+
+    seg_dir = dest_dir / "segs"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    part_urls = ([map_uri] if map_uri else []) + segments
+    part_files = []
+    for index, part_url in enumerate(part_urls):
+        part_path = seg_dir / f"part{index:05d}"
+        code, err = await _run_media_cmd([
+            "curl", "-fsSL", "--retry", "3", "-A", HLS_UA,
+            "-o", str(part_path), part_url,
+        ])
+        if code != 0 or not part_path.exists() or part_path.stat().st_size == 0:
+            raise RuntimeError(
+                f"分片下载失败（第 {index + 1}/{len(part_urls)} 个）：{err[-150:]}"
+            )
+        part_files.append(part_path)
+
+    dest = dest_dir / "media.mp4"
+    with open(part_files[0], "rb") as fh:
+        head = fh.read(16)
+    if map_uri is None and head[4:8] == b"ftyp":
+        # 分片本身是完整 mp4 文件：用 concat 分离器无损拼接
+        list_path = seg_dir / "concat.txt"
+        list_path.write_text(
+            "".join(f"file '{path.resolve()}'\n" for path in part_files),
+            encoding="utf-8",
+        )
+        code, err = await _run_media_cmd([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(list_path),
+            "-c", "copy", str(dest),
+        ])
+        if code != 0 or not dest.exists() or dest.stat().st_size == 0:
+            raise RuntimeError("mp4 分片拼接失败：" + err[-200:])
+        return dest
+
+    # TS / fMP4 分片流：二进制顺序拼接后转封装
+    joined = seg_dir / "joined.bin"
+    with open(joined, "wb") as out:
+        for part_path in part_files:
+            with open(part_path, "rb") as fh:
+                shutil.copyfileobj(fh, out, 1024 * 1024)
+    if not await _ffmpeg_copy_to_mp4(joined, dest):
+        raise RuntimeError("分片拼接后转封装 mp4 失败")
+    return dest
+
+
+async def _download_m3u8(url, dest_dir):
+    """m3u8 下载：ffmpeg 按播放器方式整体拉流；失败或时长明显不足时
+    回退为逐分片下载拼接。"""
+    dest_dir = Path(dest_dir)
+    dest = dest_dir / "media.mp4"
+
+    text = ""
+    total = 0.0
+    try:
+        text = await _fetch_playlist_text(url)
+        variants, _s, _m, total = _parse_hls_playlist(text, url)
+        if variants:
+            variant_url = max(variants, key=lambda item: item[0])[1]
+            variant_text = await _fetch_playlist_text(variant_url)
+            _v, _s, _m, total = _parse_hls_playlist(variant_text, variant_url)
+    except Exception:
+        logging.warning("读取 m3u8 播放列表失败，直接尝试 ffmpeg 拉流：%s", url)
+
+    if await _ffmpeg_copy_to_mp4(url, dest, user_agent=True):
+        if total <= 0:
+            return dest
+        duration, _w, _h = await _get_video_metadata(dest)
+        if duration == 0 or duration >= total * 0.9:
+            return dest
+        logging.warning(
+            "ffmpeg 直拉时长不足（%.1f < %.1f），回退逐分片下载", duration, total
+        )
+        dest.unlink(missing_ok=True)
+
+    if not text:
+        text = await _fetch_playlist_text(url)
+    return await _download_hls_segments(url, text, dest_dir)
+
+
+async def download_stream_url(url, dest_dir):
+    """流媒体/视频直链下载，返回文件路径。
+
+    m3u8 不走 yt-dlp：yt-dlp 对缺少 #EXT-X-TARGETDURATION 的播放列表
+    会把每个分片当作独立 format，-f best 只下其中一个（几百 MB 的视频
+    只下到几秒）。m3u8 改走 _download_m3u8；mpd 与单文件直链仍走 yt-dlp。
+    """
+    dest_dir = Path(dest_dir)
+    if _media_url_suffix(url) == ".m3u8":
+        return await _download_m3u8(url, dest_dir)
     base_cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist",
@@ -3661,7 +3911,34 @@ async def download_stream_url(url, dest_dir):
     raise RuntimeError("yt-dlp 下载失败：" + last_error[-300:])
 
 
-async def run_media_url_job(url, target, status_message):
+def _sanitize_filename(name):
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", name or "").strip().strip(".")
+    return cleaned[:120]
+
+
+def _named_media_file(media_file, url, custom_name):
+    """按 -n 指定的名字重命名下载好的文件并返回新路径。
+
+    流链接（m3u8/mpd）本身没有文件名，直接用指定名；文件直链已有
+    文件名时，把指定名附加在原名后面。未指定名字时原样返回。
+    """
+    if not custom_name:
+        return media_file
+    media_file = Path(media_file)
+    url_stem = Path(unquote(url.split("?", 1)[0])).stem
+    if _media_url_suffix(url) in (".m3u8", ".mpd") or not url_stem:
+        new_stem = _sanitize_filename(custom_name)
+    else:
+        new_stem = _sanitize_filename(url_stem + custom_name)
+    if not new_stem:
+        return media_file
+    dest = media_file.with_name(new_stem + media_file.suffix)
+    if dest != media_file:
+        media_file.rename(dest)
+    return dest
+
+
+async def run_media_url_job(url, target, status_message, custom_name=None):
     """下载一条媒体直链并转发到目标频道，结束后清理临时文件。"""
     job_dir = CACHE_DIR / f"url_{uuid.uuid4().hex[:12]}"
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -3673,6 +3950,7 @@ async def run_media_url_job(url, target, status_message):
         else:
             media_file = await download_stream_url(url, job_dir)
 
+        media_file = _named_media_file(media_file, url, custom_name)
         output_files = [media_file]
         stage = "切片"
         if (
@@ -3692,12 +3970,14 @@ async def run_media_url_job(url, target, status_message):
             status_message=status_message,
         )
         await edit_status(status_message, "✅ 转发完成")
+        return True
     except Exception as e:
         logging.exception("Media URL job failed: %s", url)
         try:
             await edit_status(status_message, f"❌ {stage}失败：{e}")
         except Exception:
             pass
+        return False
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)
 
@@ -3740,12 +4020,17 @@ async def start_handler(event):
         "💬 带评论区（默认不转评论区，需要时加参数）：\n"
         "在链接最后加上空格和 -c，连评论区媒体一起转\n"
         "https://t.me/channel/123 -c\n\n"
+        "🏷 手动命名（TG 链接与媒体直链通用，/range 不用）：\n"
+        "在链接最后加上空格和 -n 名字\n"
+        "https://t.me/channel/123 -n 我的视频\n"
+        "有原始文件名的在原名后附加，没有的直接用该名\n\n"
         "🚀 区间批量转发（未限制转发的频道，个人号原生转发，不下载不上传）：\n"
         "/range 起始链接 结束链接\n"
         "/range 起始链接 end\n"
         "/range 起始链接 结束链接 -c（连评论区一并转发，不加只搬主贴）\n\n"
         "🎬 媒体直链：直接发送 m3u8 / mpd / mp4 等视频直链或图片直链，"
-        "自动下载并转发（视频取最高画质、自动带封面图）"
+        "自动下载并转发（视频取最高画质、自动带封面图）\n"
+        "链接后加 -n 名字 可手动命名：流链接直接用该名，文件直链在原名后附加"
     )
 
 
@@ -4236,7 +4521,7 @@ async def clearcache_handler(event):
 # ============================================================
 # 链接转存
 # ============================================================
-async def run_transfer(event, link, status_message=None, cache_dir=None):
+async def run_transfer(event, link, status_message=None, cache_dir=None, custom_name=None):
     if not is_allowed(event.sender_id):
         return False
 
@@ -4407,11 +4692,25 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
                 f"♻️ 命中缓存：{len(cached_files)} 个文件\n开始上传..."
             )
             set_job_stage("上传")
+            cached_display_names = None
+            if custom_name and len(cached_files) == len(messages):
+                cached_stems = _custom_display_stems(
+                    list(zip(
+                        sorted(messages, key=lambda m: m.id),
+                        cached_files,
+                    )),
+                    custom_name,
+                )
+                cached_display_names = [
+                    f"{stem}{Path(one_file).suffix}" if stem else Path(one_file).name
+                    for stem, one_file in zip(cached_stems, cached_files)
+                ]
             count = await upload_media_group(
                 cached_files,
                 target,
                 caption=next((getattr(m, "message", None) for m in messages if getattr(m, "message", None)), None),
                 status_message=status_message,
+                display_names=cached_display_names,
             )
             # send_album_from_handles 已经安排最终状态更新。
             # 这里不再同步编辑，避免覆盖“📦 媒体组发送完成”并阻塞下一任务。
@@ -4464,6 +4763,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None):
             task_dir,
             status_message=status_message,
             source_peer=source_peer,
+            custom_name=custom_name,
         )
 
         # send_album_from_handles 已经安排最终状态更新。
@@ -4548,16 +4848,10 @@ async def link_handler(event):
         return
 
     # >>> 修改开始：媒体直链（m3u8 / mp4 / 图片等）下载转发
+    # 直链与 TG 链接共用同一任务队列：统一排队、状态、取消与失败列表。
     media_urls = extract_media_urls(event.raw_text)
-    if media_urls:
-        media_target = get_user(event.sender_id)["target"]
-        for media_url in media_urls:
-            media_status = await event.reply(
-                f"🎬 收到媒体链接，开始处理：\n{media_url}"
-            )
-            asyncio.create_task(
-                run_media_url_job(media_url, media_target, media_status)
-            )
+    name_match = re.search(r"\s-n\s+(.+)$", event.raw_text, re.DOTALL)
+    custom_name = name_match.group(1).strip() if name_match else None
     # <<< 修改结束
 
     # 一条消息中允许粘贴任意多个 Telegram 链接。
@@ -4590,7 +4884,7 @@ async def link_handler(event):
             seen.add(normalized)
             links.append((normalized, parsed))
 
-    if not links:
+    if not links and not media_urls:
         return
 
     # 如果上一批已经全部结束，新来的链接开启新的一批统计。
@@ -4604,6 +4898,23 @@ async def link_handler(event):
 
     # 状态消息永远移动到“最新链接”下面。
     await create_or_move_global_status(event, force_new=True)
+
+    # >>> 修改开始：媒体直链入队（与 TG 链接同批统计、同一状态消息）
+    for media_url in media_urls:
+        media_job_id = uuid.uuid4().hex
+        media_job = TransferJob(
+            job_id=media_job_id,
+            user_id=event.sender_id,
+            link=media_url,
+            event=event,
+            kind="media",
+            custom_name=custom_name,
+        )
+        JOBS[media_job_id] = media_job
+        USER_JOBS.setdefault(event.sender_id, []).append(media_job_id)
+        BATCH_TOTAL += 1
+        await JOB_QUEUE.put(media_job)
+    # <<< 修改结束
 
     for link_text, (peer, message_id) in links:
         job_id = uuid.uuid4().hex
@@ -4620,6 +4931,7 @@ async def link_handler(event):
             link=link_text,
             event=event,
             cache_dir=str(cached_dir) if cached_dir else None,
+            custom_name=custom_name,
         )
         if cached_dir:
             reserve_cache(cached_dir)
@@ -4660,9 +4972,22 @@ async def transfer_worker(worker_id):
             job.status_message = GLOBAL_STATUS_MESSAGE
             token = CURRENT_JOB_ID.set(job.job_id)
             try:
-                job.task = asyncio.create_task(
-                    run_transfer(job.event, job.link, GLOBAL_STATUS_MESSAGE, job.cache_dir)
-                )
+                if job.kind == "media":
+                    job.task = asyncio.create_task(
+                        run_media_url_job(
+                            job.link,
+                            get_user(job.user_id)["target"],
+                            GLOBAL_STATUS_MESSAGE,
+                            custom_name=job.custom_name,
+                        )
+                    )
+                else:
+                    job.task = asyncio.create_task(
+                        run_transfer(
+                            job.event, job.link, GLOBAL_STATUS_MESSAGE,
+                            job.cache_dir, custom_name=job.custom_name,
+                        )
+                    )
             finally:
                 CURRENT_JOB_ID.reset(token)
 
