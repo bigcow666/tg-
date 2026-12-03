@@ -27,6 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/bigcow666/tg-/main/install_telegram
 API_ID: 12345678
 API_HASH: 0123456789abcdef0123456789abcdef
 BOT_TOKEN: 1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+所有者 Telegram ID: 123456789
 授权账号 User ID: 123456789,987654321
 目标频道 ID: -1001234567890
 缓存大小限制 (GB): 10
