@@ -421,6 +421,10 @@ def load_persistent_queue():
                 if not extract_media_urls(link):
                     logging.warning("Skipping invalid persisted media job: %s", link)
                     continue
+            elif kind == "web":
+                if not extract_web_urls(link):
+                    logging.warning("Skipping invalid persisted web job: %s", link)
+                    continue
             elif not parse_message_link(link):
                 logging.warning("Skipping invalid persisted job link: %s", link)
                 continue
@@ -3636,6 +3640,34 @@ def _media_url_suffix(url):
     return Path(url.split("?", 1)[0]).suffix.lower()
 
 
+# >>> 修改开始：网页链接（yt-dlp 站点提取）
+WEB_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+
+def extract_web_urls(text):
+    """网页链接：http(s) 链接中既不是 TG 帖子链接、也不是媒体直链的那些。
+
+    这类链接交给 yt-dlp 的站点提取器解析（如视频网页），提取不了的
+    会在下载时如实报错并记入失败列表，不静默吞掉。
+    """
+    text = text or ""
+    media_urls = extract_media_urls(text)
+    urls = []
+    seen = set()
+    for match in WEB_URL_RE.finditer(text):
+        url = match.group(0).rstrip(").,，。、;；:：!！?？]}>\"'")
+        if not url or url in seen:
+            continue
+        if any(url == m or url.startswith(m) for m in media_urls):
+            continue
+        if "t.me/" in url or parse_message_link(url):
+            continue
+        seen.add(url)
+        urls.append(url)
+    return urls
+# <<< 修改结束
+
+
 async def download_image_url(url, dest_dir):
     """图片直链：直接 HTTP 下载，返回文件路径。"""
     suffix = _media_url_suffix(url) or ".jpg"
@@ -4089,7 +4121,9 @@ async def start_handler(event):
         "/range 起始链接 结束链接 -c（连评论区一并转发，不加只搬主贴）\n\n"
         "🎬 媒体直链：直接发送 m3u8 / mpd / mp4 等视频直链或图片直链，"
         "自动下载并转发（视频取最高画质、自动带封面图）\n"
-        "链接后加 -n 名字 可手动命名：名字写进转发内容的文字说明"
+        "链接后加 -n 名字 可手动命名：名字写进转发内容的文字说明\n\n"
+        "🌐 网页链接：直接发送视频网页链接（YouTube、PornHub 等站点），"
+        "自动提取下载并转发，同样支持 -n 命名"
     )
 
 
@@ -4898,6 +4932,9 @@ async def link_handler(event):
     # >>> 修改开始：媒体直链（m3u8 / mp4 / 图片等）下载转发
     # 直链与 TG 链接共用同一任务队列：统一排队、状态、取消与失败列表。
     media_urls = extract_media_urls(event.raw_text)
+    # >>> 修改开始：网页链接（yt-dlp 站点提取）
+    web_urls = extract_web_urls(event.raw_text)
+    # <<< 修改结束
     name_match = re.search(r"\s-n\s+(.+)$", event.raw_text, re.DOTALL)
     custom_name = name_match.group(1).strip() if name_match else None
     # <<< 修改结束
@@ -4932,7 +4969,7 @@ async def link_handler(event):
             seen.add(normalized)
             links.append((normalized, parsed))
 
-    if not links and not media_urls:
+    if not links and not media_urls and not web_urls:
         return
 
     # 如果上一批已经全部结束，新来的链接开启新的一批统计。
@@ -4962,6 +4999,23 @@ async def link_handler(event):
         USER_JOBS.setdefault(event.sender_id, []).append(media_job_id)
         BATCH_TOTAL += 1
         await JOB_QUEUE.put(media_job)
+    # <<< 修改结束
+
+    # >>> 修改开始：网页链接入队（与直链同批统计、同一状态消息）
+    for web_url in web_urls:
+        web_job_id = uuid.uuid4().hex
+        web_job = TransferJob(
+            job_id=web_job_id,
+            user_id=event.sender_id,
+            link=web_url,
+            event=event,
+            kind="web",
+            custom_name=custom_name,
+        )
+        JOBS[web_job_id] = web_job
+        USER_JOBS.setdefault(event.sender_id, []).append(web_job_id)
+        BATCH_TOTAL += 1
+        await JOB_QUEUE.put(web_job)
     # <<< 修改结束
 
     for link_text, (peer, message_id) in links:
@@ -5020,7 +5074,7 @@ async def transfer_worker(worker_id):
             job.status_message = GLOBAL_STATUS_MESSAGE
             token = CURRENT_JOB_ID.set(job.job_id)
             try:
-                if job.kind == "media":
+                if job.kind in ("media", "web"):
                     job.task = asyncio.create_task(
                         run_media_url_job(
                             job.link,
