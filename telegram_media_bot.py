@@ -300,6 +300,27 @@ def note_comment_error(text):
         JOB_COMMENT_ERRORS[job_id] = str(text)
 
 
+FAILED_TASKS_LIMIT = 50
+
+
+def append_failed_task(item):
+    """记入失败存档：只保留最近 FAILED_TASKS_LIMIT 条，超了丢最旧的。"""
+    FAILED_TASKS.append(item)
+    overflow = len(FAILED_TASKS) - FAILED_TASKS_LIMIT
+    if overflow > 0:
+        del FAILED_TASKS[:overflow]
+
+
+def _infer_failed_kind(item):
+    """老失败记录没有 kind 字段时，按链接形态推断（与入队时的分类一致）。"""
+    link = str(item.get("link") or "")
+    if TG_LINK_RE.search(link):
+        return "tg"
+    if _media_url_suffix(link) in MEDIA_FILE_SUFFIXES:
+        return "media"
+    return "web"
+
+
 def flush_comment_failure(user_id, link):
     """主贴已成功但评论区出过错时，把这笔评论区失败记入 FAILED_TASKS。"""
     job_id = CURRENT_JOB_ID.get()
@@ -308,11 +329,14 @@ def flush_comment_failure(user_id, link):
     text = JOB_COMMENT_ERRORS.pop(job_id, None)
     if not text:
         return
-    FAILED_TASKS.append({
+    job = JOBS.get(job_id)
+    append_failed_task({
         "job_id": job_id,
         "user_id": int(user_id),
         "link": link,
         "error": f"评论区失败：{text}"[:300],
+        "kind": "tg",
+        "custom_name": job.custom_name if job else None,
     })
 PERSISTENCE_LOCK = asyncio.Lock()
 
@@ -3622,6 +3646,9 @@ MEDIA_URL_RE = re.compile(
     re.IGNORECASE,
 )
 MEDIA_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+MEDIA_FILE_SUFFIXES = (
+    ".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".flv", ".mov", ".m4v",
+) + MEDIA_IMAGE_SUFFIXES
 YTDLP_FORMATS = ("bv*+ba/best", "best")
 from urllib.parse import urljoin
 
@@ -4030,6 +4057,33 @@ async def download_stream_url(url, dest_dir):
     raise RuntimeError("yt-dlp 下载失败：" + last_error[-300:])
 
 
+async def fetch_webpage_title(url):
+    """取视频网页的原标题，用作上传时的文字说明；取不到返回 None，不影响下载。"""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "yt_dlp",
+            "--no-playlist",
+            "--print", "%(title)s",
+            url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = stdout.decode("utf-8", "ignore").strip().splitlines()
+    title = lines[0].strip() if lines else ""
+    return title[:200] or None
+
+
 async def run_media_url_job(url, target, status_message, custom_name=None):
     """下载一条媒体直链并转发到目标频道，结束后清理临时文件。"""
     job_dir = CACHE_DIR / f"url_{uuid.uuid4().hex[:12]}"
@@ -4055,10 +4109,14 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
             )
 
         stage = "上传"
+        caption = _caption_with_name(None, custom_name)
+        if not caption and _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES:
+            # 网页链接没有现成说明：取视频原标题当说明（取不到就留空）。
+            caption = await fetch_webpage_title(url)
         await upload_media_group(
             output_files,
             target,
-            caption=_caption_with_name(None, custom_name),
+            caption=caption,
             status_message=status_message,
         )
         await edit_status(status_message, "✅ 转发完成")
@@ -4099,6 +4157,8 @@ async def start_handler(event):
         "/clearqueue - 清空任务队列（不删缓存）\n"
         "/clearcache - 手动清理缓存\n"
         "/failed - 查看失败任务\n"
+        "/retry - 重试失败任务（/retry 编号 或 /retry all）\n"
+        "/clearfailed - 清空失败记录\n"
         "/range - 区间批量转发\n"
         "/stop - 停止区间转发\n"
         "/resume - 继续区间转发\n\n"
@@ -4124,7 +4184,8 @@ async def start_handler(event):
         "自动下载并转发（视频取最高画质、自动带封面图）\n"
         "链接后加 -n 名字 可手动命名：名字写进转发内容的文字说明\n\n"
         "🌐 网页链接：直接发送视频网页链接（YouTube、PornHub 等站点），"
-        "自动提取下载并转发，同样支持 -n 命名"
+        "自动提取下载并转发；默认用视频原标题当说明，"
+        "加 -n 名字 则以该名为准"
     )
 
 
@@ -4547,7 +4608,6 @@ async def clearqueue_handler(event):
 
     global BATCH_TOTAL, BATCH_COMPLETED, BATCH_FAILED, BATCH_CANCELLED, FAILED_TASKS
     BATCH_TOTAL = BATCH_COMPLETED = BATCH_FAILED = BATCH_CANCELLED = 0
-    FAILED_TASKS.clear()
     save_persistent_queue()
     await refresh_global_status()
     await event.reply("🧹 任务队列已全部清空。\n缓存不会删除。")
@@ -4580,6 +4640,91 @@ async def failed_handler(event):
     text = "\n".join(lines)
     for start in range(0, len(text), 3800):
         await event.reply(text[start:start + 3800], link_preview=False)
+
+
+@client.on(events.NewMessage(pattern=r"^/retry(?:\s+(\S+))?$"))
+async def retry_handler(event):
+    if not is_allowed(event.sender_id):
+        await event.reply("你没有权限使用此 Bot。")
+        return
+
+    global BATCH_TOTAL, BATCH_COMPLETED, BATCH_FAILED, BATCH_CANCELLED
+    global GLOBAL_LAST_USER_MESSAGE_ID, GLOBAL_STATUS_CHAT_ID
+
+    user_id = int(event.sender_id)
+    mine = [
+        item
+        for item in FAILED_TASKS
+        if int(item.get("user_id", 0) or 0) == user_id and item.get("link")
+    ]
+    if not mine:
+        await event.reply("当前没有失败任务可重试。")
+        return
+
+    arg = (event.pattern_match.group(1) or "").strip().lower()
+    if arg == "all":
+        chosen = list(mine)
+    elif arg.isdigit():
+        index = int(arg)
+        if not 1 <= index <= len(mine):
+            await event.reply(f"编号超出范围：你共有 {len(mine)} 条失败记录。")
+            return
+        chosen = [mine[index - 1]]
+    else:
+        await event.reply("用法：/retry 编号（编号见 /failed），或 /retry all 全部重试。")
+        return
+
+    # 先从存档里摘掉要重试的：重试成功就自动销账，再失败会重新记一条。
+    chosen_ids = {id(item) for item in chosen}
+    FAILED_TASKS[:] = [item for item in FAILED_TASKS if id(item) not in chosen_ids]
+
+    # 与发新链接相同的开批与状态消息处理。
+    if active_job_count() == 0:
+        BATCH_TOTAL = BATCH_COMPLETED = BATCH_FAILED = BATCH_CANCELLED = 0
+        JOB_STATUS_TEXTS.clear()
+
+    GLOBAL_LAST_USER_MESSAGE_ID = event.id
+    GLOBAL_STATUS_CHAT_ID = int(event.chat_id or event.sender_id)
+    await create_or_move_global_status(event, force_new=True)
+
+    for item in chosen:
+        job_id = uuid.uuid4().hex
+        job = TransferJob(
+            job_id=job_id,
+            user_id=user_id,
+            link=item["link"],
+            event=event,
+            kind=item.get("kind") or _infer_failed_kind(item),
+            custom_name=item.get("custom_name"),
+        )
+        JOBS[job_id] = job
+        USER_JOBS.setdefault(user_id, []).append(job_id)
+        BATCH_TOTAL += 1
+        await JOB_QUEUE.put(job)
+
+    save_persistent_queue()
+    await event.reply(f"🔁 已重新入队 {len(chosen)} 条失败任务。")
+
+
+@client.on(events.NewMessage(pattern=r"^/clearfailed$"))
+async def clearfailed_handler(event):
+    if not is_allowed(event.sender_id):
+        await event.reply("你没有权限使用此 Bot。")
+        return
+
+    user_id = int(event.sender_id)
+    before = len(FAILED_TASKS)
+    FAILED_TASKS[:] = [
+        item
+        for item in FAILED_TASKS
+        if int(item.get("user_id", 0) or 0) != user_id
+    ]
+    removed = before - len(FAILED_TASKS)
+    save_persistent_queue()
+    if removed:
+        await event.reply(f"🧹 已清空你的失败记录：{removed} 条。")
+    else:
+        await event.reply("当前没有你的失败记录。")
 
 
 @client.on(events.NewMessage(pattern=r"^/clearcache$"))
@@ -4974,9 +5119,9 @@ async def link_handler(event):
         return
 
     # 如果上一批已经全部结束，新来的链接开启新的一批统计。
+    # 失败存档不随批次清空，只由 /clearfailed 手动清或超上限自动滚动。
     if active_job_count() == 0:
         BATCH_TOTAL = BATCH_COMPLETED = BATCH_FAILED = BATCH_CANCELLED = 0
-        FAILED_TASKS.clear()
         JOB_STATUS_TEXTS.clear()
 
     GLOBAL_LAST_USER_MESSAGE_ID = event.id
@@ -5131,14 +5276,25 @@ async def transfer_worker(worker_id):
             elif result is True:
                 job.status = "已完成"
                 BATCH_COMPLETED += 1
+                # 同一链接的历史失败记录自动销账（本任务刚记下的评论区失败除外）。
+                FAILED_TASKS[:] = [
+                    item for item in FAILED_TASKS
+                    if not (
+                        int(item.get("user_id", 0) or 0) == int(job.user_id)
+                        and item.get("link") == job.link
+                        and item.get("job_id") != job.job_id
+                    )
+                ]
             else:
                 job.status = "失败"
                 BATCH_FAILED += 1
-                FAILED_TASKS.append({
+                append_failed_task({
                     "job_id": job.job_id,
                     "user_id": int(job.user_id),
                     "link": job.link,
                     "error": (JOB_STATUS_TEXTS.get(job.job_id) or "").strip()[:300],
+                    "kind": job.kind,
+                    "custom_name": job.custom_name,
                 })
                 logging.error("Job failed: %s", job.job_id)
 
