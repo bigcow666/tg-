@@ -1408,7 +1408,7 @@ async def _scheduled_status_edit(message, message_id):
                     return
 
                 try:
-                    await message.edit(latest_text)
+                    await message.edit(latest_text, link_preview=False)
                     STATUS_EDIT_NEXT_ALLOWED[message_id] = (
                         time.monotonic() + STATUS_EDIT_MIN_INTERVAL
                     )
@@ -1485,7 +1485,7 @@ async def edit_status(message, text):
             return
 
         try:
-            await message.edit(rendered)
+            await message.edit(rendered, link_preview=False)
             STATUS_EDIT_NEXT_ALLOWED[message_id] = (
                 time.monotonic() + STATUS_EDIT_MIN_INTERVAL
             )
@@ -1576,6 +1576,7 @@ async def create_or_move_global_status(event=None, force_new=False):
             GLOBAL_STATUS_CHAT_ID,
             queue_status_text(),
             reply_to=reply_to,
+            link_preview=False,
         )
         GLOBAL_STATUS_MESSAGE_ID = GLOBAL_STATUS_MESSAGE.id
         
@@ -4578,7 +4579,7 @@ async def failed_handler(event):
 
     text = "\n".join(lines)
     for start in range(0, len(text), 3800):
-        await event.reply(text[start:start + 3800])
+        await event.reply(text[start:start + 3800], link_preview=False)
 
 
 @client.on(events.NewMessage(pattern=r"^/clearcache$"))

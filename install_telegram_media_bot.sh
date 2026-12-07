@@ -105,7 +105,7 @@ echo "[5/10] 安装 Python 依赖..."
     pillow \
     hachoir \
     aiohttp \
-    yt-dlp
+    "yt-dlp[default,curl-cffi]"
 
 echo "[6/10] 检查环境..."
 "$VENV/bin/python" - <<'PY'
@@ -116,6 +116,7 @@ import PIL
 import hachoir
 import aiohttp
 import yt_dlp
+import curl_cffi
 
 print("Python   :", sys.version.split()[0])
 print("Telethon :", telethon.__version__)
@@ -124,6 +125,7 @@ print("Pillow   :", PIL.__version__)
 print("hachoir  : OK")
 print("aiohttp  :", aiohttp.__version__)
 print("yt-dlp   :", yt_dlp.version.__version__)
+print("curl-cffi:", curl_cffi.__version__)
 PY
 
 ffmpeg -version | head -n 1
