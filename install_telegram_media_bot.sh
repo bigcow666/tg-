@@ -128,6 +128,11 @@ curl --version | head -n 1
 openssl version
 
 echo "[7/10] 交互式配置机器人参数..."
+# 管道运行（curl | bash）时 stdin 是脚本本身，read 会读到脚本内容
+# 或 EOF 并在校验循环里空转刷屏；交互输入统一改走终端。
+if [ ! -t 0 ] && [ -e /dev/tty ]; then
+    exec < /dev/tty
+fi
 SKIP_CONFIG=0
 if [ -f "$CONFIG" ]; then
     echo "检测到已有配置文件 $CONFIG，沿用现有配置，跳过参数输入。"
