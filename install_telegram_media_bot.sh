@@ -128,11 +128,9 @@ curl --version | head -n 1
 openssl version
 
 echo "[7/10] 交互式配置机器人参数..."
-# 管道运行（curl | bash）时 stdin 是脚本本身，read 会读到脚本内容
-# 或 EOF 并在校验循环里空转刷屏；交互输入统一改走终端。
-if [ ! -t 0 ] && [ -e /dev/tty ]; then
-    exec < /dev/tty
-fi
+# 管道运行（curl | bash）时 stdin 是脚本本身，下面每个 read 都单独
+# 从 /dev/tty 读键盘；不能给整个 shell 做 exec 重定向——shell 还要
+# 继续从管道读脚本后半段，重定向会让它等着用户输入脚本内容。
 SKIP_CONFIG=0
 if [ -f "$CONFIG" ]; then
     echo "检测到已有配置文件 $CONFIG，沿用现有配置，跳过参数输入。"
@@ -146,7 +144,7 @@ echo ""
 
 # API_ID 验证
 while true; do
-    read -p "API_ID (Telegram 开发者平台, 数字): " API_ID
+    read -p "API_ID (Telegram 开发者平台, 数字): " API_ID < /dev/tty
     if [[ -z "$API_ID" ]]; then
         echo "❌ API_ID 不能为空，请重新输入"
         continue
@@ -160,7 +158,7 @@ done
 
 # API_HASH 验证
 while true; do
-    read -p "API_HASH (32个字符的十六进制): " API_HASH
+    read -p "API_HASH (32个字符的十六进制): " API_HASH < /dev/tty
     if [[ -z "$API_HASH" ]]; then
         echo "❌ API_HASH 不能为空，请重新输入"
         continue
@@ -174,7 +172,7 @@ done
 
 # BOT_TOKEN 验证
 while true; do
-    read -p "BOT_TOKEN (@BotFather 获取): " BOT_TOKEN
+    read -p "BOT_TOKEN (@BotFather 获取): " BOT_TOKEN < /dev/tty
     if [[ -z "$BOT_TOKEN" ]]; then
         echo "❌ BOT_TOKEN 不能为空，请重新输入"
         continue
@@ -188,7 +186,7 @@ done
 
 # 所有者 Telegram ID 验证（防止滥用）
 while true; do
-    read -p "所有者 Telegram ID (防止VPS流量被滥用，必须是数字): " OWNER_ID
+    read -p "所有者 Telegram ID (防止VPS流量被滥用，必须是数字): " OWNER_ID < /dev/tty
     if [[ -z "$OWNER_ID" ]]; then
         echo "❌ 所有者 ID 不能为空，请重新输入"
         continue
@@ -202,7 +200,7 @@ done
 
 # ALLOWED_USERS 验证
 while true; do
-    read -p "授权账号 User ID (多个用逗号分隔，如: 123456789,987654321): " ALLOWED_USERS_INPUT
+    read -p "授权账号 User ID (多个用逗号分隔，如: 123456789,987654321): " ALLOWED_USERS_INPUT < /dev/tty
     if [[ -z "$ALLOWED_USERS_INPUT" ]]; then
         echo "❌ 授权账号不能为空，请至少输入一个，请重新输入"
         continue
@@ -217,7 +215,7 @@ while true; do
         break
     else
         echo "⚠️  警告：授权账号中不包含所有者ID ($OWNER_ID)"
-        read -p "是否继续？(y/n): " CONFIRM
+        read -p "是否继续？(y/n): " CONFIRM < /dev/tty
         if [ "$CONFIRM" = "y" ] || [ "$CONFIRM" = "Y" ]; then
             break
         fi
@@ -226,7 +224,7 @@ done
 
 # 目标频道 ID 验证
 while true; do
-    read -p "目标频道 ID (例如: -1001234567890): " TARGET_CHAT_ID
+    read -p "目标频道 ID (例如: -1001234567890): " TARGET_CHAT_ID < /dev/tty
     if [[ -z "$TARGET_CHAT_ID" ]]; then
         echo "❌ 目标频道 ID 不能为空，请重新输入"
         continue
@@ -239,7 +237,7 @@ while true; do
 done
 
 # MAX_CACHE_GB 验证（允许空值，使用默认值）
-read -p "缓存大小限制 (GB, 默认10): " MAX_CACHE_GB
+read -p "缓存大小限制 (GB, 默认10): " MAX_CACHE_GB < /dev/tty
 MAX_CACHE_GB=${MAX_CACHE_GB:-10}
 if ! [[ "$MAX_CACHE_GB" =~ ^[0-9]+$ ]]; then
     echo "⚠️  缓存大小格式错误，使用默认值 10GB"
