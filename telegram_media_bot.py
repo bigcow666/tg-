@@ -3852,10 +3852,11 @@ async def range_handler(event):
     skip_comments = not flag_c
     tokens = [t for t in raw.split() if t not in ("-m", "-c")]
 
-    if len(tokens) < 2:
+    if not tokens:
         await event.reply(
             "用法：\n"
             "/range <起始链接> <结束链接|结束ID|end> [-c]\n"
+            "/range <单个链接> [-c]：只转这一条，是媒体组时自动整组转\n"
             "-c 表示连评论区一并转发；不加只搬主贴。"
         )
         return
@@ -3865,6 +3866,19 @@ async def range_handler(event):
         await event.reply("❌ 第一个参数不是有效的消息链接。")
         return
     src_peer, start_id = parsed_start
+
+    if len(tokens) == 1:
+        # 单个链接也转：是媒体组时自动展开整组——把结束点扩到
+        # 组内最大 ID、起始点改成最小 ID，下面按区间流程照常转发。
+        single_msg = await get_linked_message(
+            src_peer, start_id, source_client=user_td)
+        if single_msg is not None and msg_grouped_id(single_msg):
+            members = await get_album_messages(
+                src_peer, single_msg, source_client=user_td)
+            member_ids = [msg_id(m) for m in members if m]
+            if member_ids:
+                tokens = [tokens[0], str(max(member_ids))]
+                start_id = min(member_ids)
 
     end_token = tokens[1].strip().lower()
     if end_token in ("end", "all", "latest"):
