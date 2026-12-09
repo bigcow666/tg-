@@ -2885,7 +2885,7 @@ MEDIA_FILE_SUFFIXES = (
     ".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".flv", ".mov", ".m4v",
 ) + MEDIA_IMAGE_SUFFIXES
 YTDLP_FORMATS = ("bv*+ba/best", "best")
-from urllib.parse import urljoin
+from urllib.parse import urljoin, unquote
 
 
 def extract_media_urls(text):
@@ -2901,6 +2901,28 @@ def extract_media_urls(text):
 
 def _media_url_suffix(url):
     return Path(url.split("?", 1)[0]).suffix.lower()
+
+
+# 直链网址自带的文件名太通用时不当名字用（没有信息量）
+_URL_NAME_STOPLIST = {
+    "media", "video", "index", "playlist", "stream", "file", "download",
+}
+
+
+def _name_from_url(url):
+    """直链自带文件名时取它当名字（URL 解码、去掉扩展名）。
+
+    网址最后一段是文件名时用它的主干；没有文件名、或主干是
+    media/index 这类通用词时返回 None（说明留空）。
+    """
+    raw = url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    name = unquote(raw.rsplit("/", 1)[-1]).strip()
+    if not name:
+        return None
+    stem = Path(name).stem.strip()
+    if not stem or stem.lower() in _URL_NAME_STOPLIST:
+        return None
+    return stem[:200]
 
 
 # 网页链接（yt-dlp 站点提取）
@@ -3429,9 +3451,13 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
 
         stage = "上传"
         caption = _caption_with_name(None, custom_name)
-        if not caption and _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES:
-            # 网页链接没有现成说明：取视频原标题当说明（取不到就留空）。
-            caption = await fetch_webpage_title(url)
+        if not caption:
+            if _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES:
+                # 网页链接没有现成说明：取视频原标题当说明（取不到就留空）。
+                caption = await fetch_webpage_title(url)
+            else:
+                # 直链：网址自带文件名时拿它当说明（-n 指定仍然优先）。
+                caption = _name_from_url(url)
         await upload_media_group(
             output_files,
             target,
