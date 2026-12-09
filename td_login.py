@@ -15,13 +15,16 @@ API_ID / API_HASH 自动从 /etc/tg-media-bot/config.json 读取
 （或环境变量 TG_BOT_CONFIG 指定的配置文件）。
 
 注意：运行本脚本前请先停掉机器人服务（systemctl stop tg-media-bot），
-TDLib 数据库同一时间只能被一个进程打开；登录完再启动服务。
+TDLib 数据库同一时间只能被一个进程打开；登录成功后脚本会自动把
+服务启动回来，并报告服务与个人号的就绪状态。
 """
 import asyncio
 import getpass
 import json
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -43,6 +46,55 @@ def load_api_config():
             return int(cfg["API_ID"]), str(cfg["API_HASH"])
     raise SystemExit(
         "找不到配置文件 /etc/tg-media-bot/config.json，无法读取 API_ID/API_HASH")
+
+
+def restart_and_report():
+    """登录成功后自动启动机器人服务，并报告服务与个人号就绪状态。"""
+    try:
+        probe = subprocess.run(
+            ["systemctl", "cat", "tg-media-bot.service"],
+            capture_output=True, timeout=10)
+    except Exception:
+        probe = None
+    if probe is None or probe.returncode != 0:
+        print("未检测到 tg-media-bot 服务，请手动启动机器人。")
+        return
+
+    since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    try:
+        subprocess.run(["systemctl", "start", "tg-media-bot"], timeout=60)
+    except Exception as e:
+        print(f"自动启动服务失败（{e}），请手动执行："
+              "systemctl start tg-media-bot")
+        return
+    print("已自动启动 tg-media-bot 服务，正在确认运行状态...", flush=True)
+
+    ready = False
+    for _ in range(15):
+        time.sleep(2)
+        try:
+            out = subprocess.run(
+                ["journalctl", "-u", "tg-media-bot", "--since", since,
+                 "--no-pager", "-o", "cat"],
+                capture_output=True, text=True, timeout=10).stdout
+        except Exception:
+            out = ""
+        if "TDLib(user) 已就绪" in out:
+            ready = True
+            break
+        if "TDLib(user) 未登录" in out:
+            break
+
+    try:
+        active = subprocess.run(
+            ["systemctl", "is-active", "tg-media-bot"],
+            capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        active = "未知"
+    if ready:
+        print(f"服务状态：{active}，个人号已就绪 ✅")
+    else:
+        print(f"服务状态：{active}（个人号就绪状态请看机器人状态消息的 ⚡ 行）")
 
 
 async def amain():
@@ -71,7 +123,8 @@ async def amain():
         me = client.me or {}
         name = me.get("first_name") or ""
         print(f"✅ 登录成功（{name}，ID：{me.get('id')}）。"
-              "登录状态已保存，启动 tg-media-bot 后个人号自动生效。")
+              "登录状态已保存。")
+        restart_and_report()
         return 0
 
     print("❌ 登录未完成：请确认手机号/验证码/密码后重试。")
