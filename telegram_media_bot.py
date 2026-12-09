@@ -1051,6 +1051,31 @@ def _comment_thread_error_text(e):
             f"原因：{type(e).__name__}: {e}")
 
 
+async def _resolve_target_thread(target, main_post_id):
+    """目标侧分层定位：目标是带讨论群的频道时，找新主贴的评论锚点。
+
+    返回 (discussion_chat_id, anchor_id)；目标是群组、频道无讨论群
+    或定位失败时返回 None，调用方按平铺发到目标本身。
+    """
+    try:
+        is_channel = await _is_broadcast_channel(target)
+    except Exception:
+        is_channel = None
+    if is_channel is not True:
+        return None
+    for td in (bot_td, user_td):
+        if td is None:
+            continue
+        try:
+            discussion_peer, anchor_id = await resolve_discussion_peer(
+                target, main_post_id, td=td)
+        except Exception:
+            continue
+        if discussion_peer and anchor_id:
+            return discussion_peer, anchor_id
+    return None
+
+
 def post_link_label(peer, post_id):
     """把来源帖子拼成可点的 t.me 链接，用于失败报告里标明是哪条帖子。"""
     if isinstance(peer, str) and peer:
@@ -1112,7 +1137,7 @@ def group_albums(messages):
     return units
 
 
-async def transfer_channel_comments(channel_peer, post_id, target, status_message=None):
+async def transfer_channel_comments(channel_peer, post_id, target, status_message=None, main_post_id=None):
     """把频道帖子评论区（关联讨论群）里的全部媒体转存到目标。
 
     只统计帖子下的一级评论；评论本身是媒体组时整组转存。
@@ -1181,6 +1206,15 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
     if not albums:
         return 0, 0
 
+    # 评论落点按目标类型分层：目标是群组→平铺进群组；目标是频道且
+    # 有讨论群→发到讨论群、挂在新主贴下面；频道无讨论群→平铺进频道。
+    dest_peer = target
+    dest_reply_to = None
+    if main_post_id:
+        layered = await _resolve_target_thread(target, main_post_id)
+        if layered and layered[0]:
+            dest_peer, dest_reply_to = layered
+
     sent = 0
     failures = []
     for members in albums:
@@ -1201,11 +1235,12 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
                 _write_manifest(cached_dir, cached_data)
                 await upload_media_group(
                     cached_files,
-                    target,
+                    dest_peer,
                     caption=caption,
                     status_message=status_message,
                     kinds=cached_data.get("kinds")
                     or _derive_kinds_from_messages(cached_files, members),
+                    reply_to=dest_reply_to,
                 )
                 sent += 1
             except Exception as e:
@@ -1221,11 +1256,12 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         try:
             await process_album(
                 members,
-                target,
+                dest_peer,
                 comment_dir,
                 status_message=status_message,
                 source_peer=discussion_peer,
                 source_client=user_td,
+                reply_to=dest_reply_to,
             )
             sent += 1
         except Exception as e:
@@ -1327,7 +1363,7 @@ async def precheck_comments(channel_peer, post_id, status_message=None, source_c
     return "ok"
 
 
-async def maybe_transfer_comments(channel_peer, post_id, target, status_message=None, source_client=None):
+async def maybe_transfer_comments(channel_peer, post_id, target, status_message=None, source_client=None, main_post_id=None):
     """仅当来源是广播频道帖子时，自动转存其评论区媒体。
 
     任何异常都只记日志，不影响帖子本身的转存结果。
@@ -1343,6 +1379,7 @@ async def maybe_transfer_comments(channel_peer, post_id, target, status_message=
             post_id,
             target,
             status_message=status_message,
+            main_post_id=main_post_id,
         )
     except Exception:
         logging.exception("Auto comment transfer failed")
@@ -2146,6 +2183,7 @@ async def upload_media_group(
     caption=None,
     status_message=None,
     kinds=None,
+    reply_to=None,
 ):
     """把本地文件发到目标（机器人号 TDLib 上传，官方库内部分块并行）。
 
@@ -2156,6 +2194,7 @@ async def upload_media_group(
     total = len(files)
     if kinds is not None and len(kinds) != total:
         kinds = None
+    first_sent_id = None
     target_chat_id = await resolve_chat_id(bot_td, target)
 
     if status_message:
@@ -2228,8 +2267,11 @@ async def upload_media_group(
                 if len(contents) == 1:
                     return [await bot_td.send_content(
                         target_chat_id, contents[0],
+                        reply_to_message_id=reply_to,
                         progress_cb=_on_progress)]
-                res = await bot_td.send_album(target_chat_id, contents)
+                res = await bot_td.send_album(
+                    target_chat_id, contents,
+                    reply_to_message_id=reply_to)
                 sent_messages = res.get("messages") or []
                 stop = bot_td.track_uploads(sent_messages, _on_progress)
                 try:
@@ -2243,7 +2285,10 @@ async def upload_media_group(
             watcher = (asyncio.ensure_future(_upload_watch())
                        if status_message else None)
             try:
-                await td_flood_retry(_send_chunk, attempts=3, what="上传")
+                chunk_sent = await td_flood_retry(
+                    _send_chunk, attempts=3, what="上传")
+                if chunk_sent and first_sent_id is None:
+                    first_sent_id = msg_id(chunk_sent[0])
             except Exception as album_error:
                 logging.exception("Album send FAILED: %s", album_error)
                 if not ALBUM_DIAGNOSTIC_MODE:
@@ -2252,13 +2297,16 @@ async def upload_media_group(
                 single_errors = []
                 for index, content in enumerate(contents):
                     try:
-                        await td_flood_retry(
+                        sent_one = await td_flood_retry(
                             lambda c=content: bot_td.send_content(
                                 target_chat_id, c,
+                                reply_to_message_id=reply_to,
                                 progress_cb=_on_progress),
                             attempts=3,
                             what="上传",
                         )
+                        if sent_one is not None and first_sent_id is None:
+                            first_sent_id = msg_id(sent_one)
                     except Exception as single_error:
                         single_errors.append(
                             (Path(chunk_files[index]).name, single_error))
@@ -2281,7 +2329,7 @@ async def upload_media_group(
         asyncio.create_task(edit_status(
             status_message, f"📦 媒体组发送完成\n{total} 个媒体"))
 
-    return True
+    return first_sent_id
 
 # ============================================================
 # 媒体组处理
@@ -2300,7 +2348,7 @@ def _caption_with_name(caption, custom_name):
     return custom_name[:1024]
 
 
-async def process_album(messages, target, task_dir, status_message=None, source_peer=None, custom_name=None, source_client=None):
+async def process_album(messages, target, task_dir, status_message=None, source_peer=None, custom_name=None, source_client=None, reply_to=None):
     task_dir = Path(task_dir)
     task_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2380,7 +2428,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
     # 下载/切片全部完成后立即登记为“可复用缓存”。
     # 即使后面的上传被取消，这些完整文件也会保留，下一次任务可直接复用。
     rel_files = [str(Path(x).resolve().relative_to(task_dir.resolve())) for x in output_files]
-    _write_manifest(task_dir, {
+    manifest_data = {
         "version": 1,
         "ready": True,
         "peer": str(source_peer),
@@ -2391,21 +2439,30 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         "last_used": time.time(),
         "use_count": 0,
         "miss_count": 0,
-    })
+    }
+    _write_manifest(task_dir, manifest_data)
 
     set_job_stage("上传")
 
     # Telegram album 每批最多 10 个媒体。
     # 大视频被切成多个 part 后，可能自然变成多个 album。
-    await upload_media_group(
+    first_sent_id = await upload_media_group(
         output_files,
         target,
         caption=caption,
         status_message=status_message,
         kinds=output_kinds,
+        reply_to=reply_to,
     )
 
-    return len(downloaded)
+    if first_sent_id:
+        # 记住主贴在目标里的消息 ID：命中缓存重跑时，
+        # 评论仍能按这个锚点分层发进目标讨论群。
+        manifest_data["sent_post"] = {
+            "target": str(target), "id": first_sent_id}
+        _write_manifest(task_dir, manifest_data)
+
+    return len(downloaded), first_sent_id
 
 
 # ============================================================
@@ -2413,7 +2470,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
 #
 # 仅适用于未限制转发的频道。主贴按 10 条一批打包转发，相册不拆；
 # 带评论的主贴单独转发，再把评论区媒体转发到目标频道该帖的评论区。
-# 进度存 range_state.json，/stop 后可用 /resume 断点续转。
+# 进度存 range_state.json，/pauserange 后可用 /resume 断点续转。
 #
 #
 # 批 10 条、批间 30 秒、每 200 条冷却 180 秒、FloodWait 立即停任务
@@ -2427,6 +2484,7 @@ RANGE_COOLDOWN_SECONDS = 180
 
 range_running = False
 range_cancel_event = asyncio.Event()
+range_discard_state = False
 
 
 class RangeFloodError(Exception):
@@ -2569,9 +2627,10 @@ def _range_message_skippable(message):
 
 async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments, status_message):
     """区间批量转发主流程。进度持续写入 RANGE_STATE_FILE，支持 /resume。"""
-    global range_running
+    global range_running, range_discard_state
 
     range_cancel_event.clear()
+    range_discard_state = False
     range_running = True
 
     src_chat = await resolve_chat_id(user_td, src_peer)
@@ -2713,10 +2772,17 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
             while cur <= latest_id:
                 if range_cancel_event.is_set():
                     await flush_pending()
-                    await edit_status(
-                        status_message,
-                        "⏸ 区间转发已暂停，发送 /resume 继续。",
-                    )
+                    if range_discard_state:
+                        clear_range_state()
+                        await edit_status(
+                            status_message,
+                            "🛑 区间转发已取消，进度已清空。",
+                        )
+                    else:
+                        await edit_status(
+                            status_message,
+                            "⏸ 区间转发已暂停，发送 /resume 继续。",
+                        )
                     return
 
                 batch_end = min(cur + 99, latest_id)
@@ -2731,10 +2797,17 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
                             cur_album = []
                             cur_gid = None
                         await flush_pending()
-                        await edit_status(
-                            status_message,
-                            "⏸ 区间转发已暂停，发送 /resume 继续。",
-                        )
+                        if range_discard_state:
+                            clear_range_state()
+                            await edit_status(
+                                status_message,
+                                "🛑 区间转发已取消，进度已清空。",
+                            )
+                        else:
+                            await edit_status(
+                                status_message,
+                                "⏸ 区间转发已暂停，发送 /resume 继续。",
+                            )
                         return
 
                     if not msg or _range_message_skippable(msg):
@@ -2764,6 +2837,13 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
                             f"• 已转发：{state['done_count']} 条",
                         )
         except RangeFloodError as e:
+            if range_discard_state:
+                clear_range_state()
+                await edit_status(
+                    status_message,
+                    "🛑 区间转发已取消，进度已清空。",
+                )
+                return
             save_range_state(state)
             await edit_status(
                 status_message,
@@ -3465,12 +3545,18 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
             )
             # 帖子转存完成后自动转存评论区媒体
             if comment_id is None and comments_state == "ok":
+                sent_post = cached_data.get("sent_post") or {}
+                cached_main_id = (
+                    sent_post.get("id")
+                    if str(sent_post.get("target")) == str(target)
+                    else None)
                 await maybe_transfer_comments(
                     peer,
                     message_id,
                     target,
                     status_message=status_message,
                     source_client=source_client,
+                    main_post_id=cached_main_id,
                 )
             if comment_id is None and with_comments:
                 flush_comment_failure(event.sender_id, link)
@@ -3505,7 +3591,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
         )
 
         set_job_stage("下载")
-        await process_album(
+        _count, main_post_id = await process_album(
             messages,
             target,
             task_dir,
@@ -3523,6 +3609,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
                 target,
                 status_message=status_message,
                 source_client=source_client,
+                main_post_id=main_post_id,
             )
         if comment_id is None and with_comments:
             flush_comment_failure(event.sender_id, link)
@@ -3623,7 +3710,8 @@ async def start_handler(event):
         "/retry - 重试失败任务（/retry 编号 或 /retry all）\n"
         "/clearfailed - 清空失败记录（带编号只删一条）\n"
         "/range - 区间批量转发\n"
-        "/stop - 停止区间转发\n"
+        "/pauserange - 暂停区间转发\n"
+        "/cancelallrange - 取消区间转发并清空进度\n"
         "/resume - 继续区间转发\n\n"
         "【链接格式与高级玩法】\n"
         "🔗 默认转存（自动智能分配身份）：\n"
@@ -3736,7 +3824,7 @@ async def target_handler(event):
     )
 
 
-# 区间批量转发命令 /range /stop /resume
+# 区间批量转发命令 /range /pauserange /resume /cancelallrange
 async def range_handler(event):
     if not is_allowed(event.sender_id):
         return
@@ -3754,7 +3842,7 @@ async def range_handler(event):
         return
 
     if range_running:
-        await event.reply("⚠️ 当前已有区间转发在运行，发送 /stop 可停止。")
+        await event.reply("⚠️ 当前已有区间转发在运行，发送 /pauserange 可暂停、/cancelallrange 可取消。")
         return
 
     raw = (event.pattern_match.group(1) or "").strip()
@@ -3817,17 +3905,36 @@ async def range_handler(event):
     )
 
 
-async def range_stop_handler(event):
+async def range_pause_handler(event):
     if not is_allowed(event.sender_id):
         return
 
     if range_running:
         range_cancel_event.set()
         await event.reply(
-            "⏳ 正在完成当前批次后停止，进度会保存，之后可 /resume 继续。"
+            "⏳ 正在完成当前批次后暂停，进度会保存，之后可 /resume 继续。"
         )
     else:
         await event.reply("当前没有正在运行的区间转发。")
+
+
+async def range_cancelall_handler(event):
+    if not is_allowed(event.sender_id):
+        return
+
+    global range_discard_state
+    if range_running:
+        range_discard_state = True
+        range_cancel_event.set()
+        await event.reply(
+            "⏳ 正在取消区间转发：当前批次处理完后停止，并清空进度。"
+        )
+        return
+    if load_range_state():
+        clear_range_state()
+        await event.reply("🧹 已清空保存的区间转发进度。")
+    else:
+        await event.reply("当前没有可清空的区间转发。")
 
 
 async def range_resume_handler(event):
@@ -4498,7 +4605,8 @@ COMMAND_ROUTES = [
     (re.compile(r"^/start$"), start_handler),
     (re.compile(r"^/target(?:\s+(-100\d+|default))?$"), target_handler),
     (re.compile(r"^/range(?:\s+(.+))?$"), range_handler),
-    (re.compile(r"^/stop$"), range_stop_handler),
+    (re.compile(r"^/pauserange$"), range_pause_handler),
+    (re.compile(r"^/cancelallrange$"), range_cancelall_handler),
     (re.compile(r"^/resume$"), range_resume_handler),
     (re.compile(r"^/status$"), status_handler),
     (re.compile(r"^/queue$"), queue_handler),
@@ -4561,7 +4669,8 @@ async def register_bot_commands():
         ("start", "开始使用"),
         ("target", "设置转存目标"),
         ("range", "区间批量转发"),
-        ("stop", "暂停区间转发"),
+        ("pauserange", "暂停区间转发"),
+        ("cancelallrange", "取消区间转发并清空进度"),
         ("resume", "继续区间转发"),
         ("status", "查看状态"),
         ("queue", "查看任务队列"),
