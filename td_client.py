@@ -127,6 +127,7 @@ class TdClient:
         self._auth_code_cb = None
         self._auth_password_cb = None
         self._auth_name_cb = None   # 新号注册时回调返回名字（装机脚本设置）
+        self._auth_submit_running = set()
         self._closed = False
 
     # ------------------------------------------------------------ 基础收发
@@ -168,15 +169,12 @@ class TdClient:
                 self._finish_start(False, needs_login=True)
         elif t == "authorizationStateWaitCode":
             if self._auth_code_cb is not None:
-                code = self._auth_code_cb()
-                self._send({"@type": "checkAuthenticationCode", "code": code})
+                self._schedule_auth_submit("code")
             else:
                 self._finish_start(False, needs_login=True)
         elif t == "authorizationStateWaitPassword":
             if self._auth_password_cb is not None:
-                pw = self._auth_password_cb()
-                self._send({"@type": "checkAuthenticationPassword",
-                            "password": pw})
+                self._schedule_auth_submit("password")
             else:
                 self._finish_start(False, needs_login=True)
         elif t == "authorizationStateWaitRegistration":
@@ -193,6 +191,42 @@ class TdClient:
             self._finish_start(True)
         elif t in ("authorizationStateClosed", "authorizationStateLoggingOut"):
             self.available = False
+
+    def _schedule_auth_submit(self, kind):
+        """把验证码/密码的提交排到事件循环里异步做（见 _auth_submit）。"""
+        if kind in self._auth_submit_running or self._loop is None:
+            return
+        self._auth_submit_running.add(kind)
+        asyncio.run_coroutine_threadsafe(self._auth_submit(kind), self._loop)
+
+    async def _auth_submit(self, kind):
+        """交互式登录的验证码/密码提交。
+
+        不能用 _send 直发：验证码错误时 TDLib 不会重发授权状态更新，
+        直发又拿不到错误响应，就会无提示干等到启动超时（2026-12-09
+        真机实测）。这里用 call() 等响应，被拒就打印错误并重新询问。
+        """
+        try:
+            while not self._closed:
+                try:
+                    if kind == "code":
+                        secret = self._auth_code_cb()
+                        req = {"@type": "checkAuthenticationCode",
+                               "code": secret}
+                    else:
+                        secret = self._auth_password_cb()
+                        req = {"@type": "checkAuthenticationPassword",
+                               "password": secret}
+                except (EOFError, KeyboardInterrupt):
+                    self._finish_start(False, needs_login=True)
+                    return
+                try:
+                    await self.call(req)
+                    return
+                except TdError as e:
+                    print(f"❌ 提交被拒：{e}，请重新输入。", flush=True)
+        finally:
+            self._auth_submit_running.discard(kind)
 
     def _finish_start(self, ok, needs_login=False):
         self.available = ok
