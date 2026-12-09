@@ -1168,7 +1168,8 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
                     target,
                     caption=caption,
                     status_message=status_message,
-                    kinds=cached_data.get("kinds"),
+                    kinds=cached_data.get("kinds")
+                    or _derive_kinds_from_messages(cached_files, members),
                 )
                 sent += 1
             except Exception as e:
@@ -2082,6 +2083,29 @@ async def _build_upload_content(file_path, caption, kind=None):
         return make_file_content(kind, path, caption)
 
     return make_file_content("document", path, caption)
+
+
+_MSG_ID_IN_NAME = re.compile(r"_msg(\d+)")
+
+
+def _derive_kinds_from_messages(files, messages):
+    """老缓存清单没存 kinds 时，按文件名里的来源消息 ID 回原消息取类型。
+
+    下载文件名统一带 _msg{消息ID}（切片分段也保留），据此逐个对回
+    来源消息的类型；对不上的文件给 None，发送时走后缀兜底。
+    """
+    by_id = {}
+    for m in messages or []:
+        try:
+            by_id[int(msg_id(m))] = msg_kind(m)
+        except Exception:
+            continue
+    kinds = []
+    for f in files:
+        found = _MSG_ID_IN_NAME.findall(Path(f).name)
+        kind = by_id.get(int(found[-1])) if found else None
+        kinds.append(kind if kind and kind != "unknown" else None)
+    return kinds
 
 
 async def upload_media_group(
@@ -3404,7 +3428,8 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
                     custom_name,
                 ),
                 status_message=status_message,
-                kinds=cached_data.get("kinds"),
+                kinds=cached_data.get("kinds")
+                or _derive_kinds_from_messages(cached_files, messages),
             )
             # 帖子转存完成后自动转存评论区媒体
             if comment_id is None and comments_state == "ok":
@@ -3564,7 +3589,7 @@ async def start_handler(event):
         "/clearcache - 手动清理缓存\n"
         "/failed - 查看失败任务\n"
         "/retry - 重试失败任务（/retry 编号 或 /retry all）\n"
-        "/clearfailed - 清空失败记录\n"
+        "/clearfailed - 清空失败记录（带编号只删一条）\n"
         "/range - 区间批量转发\n"
         "/stop - 停止区间转发\n"
         "/resume - 继续区间转发\n\n"
@@ -4107,6 +4132,31 @@ async def clearfailed_handler(event):
         return
 
     user_id = int(event.sender_id)
+    arg = (event.pattern_match.group(1) or "").strip()
+
+    if arg:
+        # 带编号只删一条，编号与 /failed、/retry 共用同一套。
+        if not arg.isdigit():
+            await event.reply(
+                "用法：/clearfailed 编号（编号见 /failed）只删一条；"
+                "不带编号清空全部。")
+            return
+        mine = [
+            item
+            for item in FAILED_TASKS
+            if int(item.get("user_id", 0) or 0) == user_id and item.get("link")
+        ]
+        index = int(arg)
+        if not 1 <= index <= len(mine):
+            await event.reply(f"编号超出范围：你共有 {len(mine)} 条失败记录。")
+            return
+        target_item = mine[index - 1]
+        FAILED_TASKS.remove(target_item)
+        save_persistent_queue()
+        await event.reply(
+            f"🧹 已删除第 {index} 条失败记录：\n{target_item.get('link')}")
+        return
+
     before = len(FAILED_TASKS)
     FAILED_TASKS[:] = [
         item
@@ -4426,7 +4476,7 @@ COMMAND_ROUTES = [
     (re.compile(r"^/clearqueue$"), clearqueue_handler),
     (re.compile(r"^/failed$"), failed_handler),
     (re.compile(r"^/retry(?:\s+(\S+))?$"), retry_handler),
-    (re.compile(r"^/clearfailed$"), clearfailed_handler),
+    (re.compile(r"^/clearfailed(?:\s+(\S+))?$"), clearfailed_handler),
     (re.compile(r"^/clearcache$"), clearcache_handler),
 ]
 
@@ -4487,6 +4537,7 @@ async def register_bot_commands():
         ("cancelall", "取消全部任务"),
         ("clearqueue", "清空任务队列"),
         ("failed", "查看失败任务链接"),
+        ("clearfailed", "清空失败记录"),
         ("clearcache", "清理残留缓存"),
     ]
 
