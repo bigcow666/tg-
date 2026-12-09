@@ -346,3 +346,34 @@ echo "  重启服务: systemctl restart tg-media-bot"
 echo ""
 
 systemctl --no-pager --full status tg-media-bot
+
+echo ""
+echo "⏳ 检查 TDLib 高速下载状态..."
+MAIN_PID=$(systemctl show -p MainPID --value tg-media-bot)
+TD_BOT_OK=0; TD_USER_OK=0; TD_USER_NOLOGIN=0
+for i in $(seq 1 10); do
+    TD_LOGS=$(journalctl _PID="$MAIN_PID" --no-pager 2>/dev/null | grep "TDLib" || true)
+    echo "$TD_LOGS" | grep -q "TDLib(bot) 已就绪" && TD_BOT_OK=1
+    echo "$TD_LOGS" | grep -q "TDLib(user) 已就绪" && TD_USER_OK=1
+    echo "$TD_LOGS" | grep -q "个人号 TDLib 未登录" && TD_USER_NOLOGIN=1
+    if [ "$TD_BOT_OK" = "1" ] && { [ "$TD_USER_OK" = "1" ] || [ "$TD_USER_NOLOGIN" = "1" ]; }; then
+        break
+    fi
+    sleep 2
+done
+
+echo ""
+echo "🚀 TDLib 高速下载状态："
+if [ "$TD_BOT_OK" = "1" ]; then
+    echo "  机器人号：✅ 已就绪（下载走 TDLib）"
+else
+    echo "  机器人号：⚠️ 未就绪（暂时走原下载方式，详情查日志：journalctl -u tg-media-bot | grep TDLib）"
+fi
+if [ "$TD_USER_OK" = "1" ]; then
+    echo "  个人号：✅ 已就绪（下载走 TDLib）"
+elif [ "$TD_USER_NOLOGIN" = "1" ]; then
+    echo "  个人号：⚠️ 未登录，运行一次下面这条命令登录后生效："
+    echo "    /root/tg_media_bot/venv/bin/python /root/tg_media_bot/td_login.py"
+else
+    echo "  个人号：未启用（未开启个人号时属正常）"
+fi
