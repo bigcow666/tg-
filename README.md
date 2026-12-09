@@ -1,6 +1,6 @@
 # Telegram Media Bot
 
-基于 Telethon 的 Telegram 机器人，用于读取消息链接中的媒体，并转存到指定目标群/频道。
+基于 TDLib（Telegram 官方库）的 Telegram 机器人：机器人号与个人号双号全部走 TDLib，用于读取消息链接中的媒体，并转存到指定目标群/频道。下载、上传、转发、评论区读取均由 TDLib 完成，不再依赖 Telethon，也不再使用 StringSession。
 
 ---
 
@@ -21,6 +21,8 @@ curl -fsSL https://raw.githubusercontent.com/bigcow666/tg-/main/install_telegram
 - ✅ systemd 服务创建
 - ✅ 自动启动并设置开机自启
 
+部署完成后，机器人号用 BOT_TOKEN 自动登录、立即生效；个人号需要再登录一次（见下方「个人号登录」一节），登录后评论区转存、-r 强制下载、/range 区间转发才可用。未登录时机器人降级为仅机器人号模式，状态消息里会显示个人号⚠️未登录，不影响普通转存。
+
 ### 部署过程中需要输入
 
 ```
@@ -37,7 +39,7 @@ BOT_TOKEN: 1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 ## 必填参数说明
 
-以下参数统一写在 `/etc/tg-media-bot/config.json` 中（不在代码目录里，更新代码碰不到它）：首次安装时脚本会提问并自动生成，也可把仓库里的 `config.example.json` 复制到该路径后手动填写。更新代码（重跑安装脚本）不会覆盖它，不用重复输入；旧版写在 `telegram_media_bot.py` 里的配置会在更新时自动迁移过去。
+以下参数统一写在 `/etc/tg-media-bot/config.json` 中（不在代码目录里，更新代码碰不到它）：首次安装时脚本会提问并自动生成，也可把仓库里的 `config.example.json` 复制到该路径后手动填写。更新代码（重跑安装脚本）不会覆盖它，不用重复输入；旧版写在 `telegram_media_bot.py` 里的配置会在更新时自动迁移过去。v2 已取消 StringSession：旧配置里若残留 `ENABLE_USER_LOGIN` / `USER_SESSION_STRING`，更新时会被自动移除（个人号登录状态改存在程序目录的 `tdlib/user` 下）。
 
 ### API_ID
 Telegram 开发者平台申请的 API ID。
@@ -91,6 +93,25 @@ Telegram 开发者平台申请的 API Hash。
 ```json
 "MAX_CACHE_GB": 10
 ```
+
+---
+
+## 个人号登录（装机后做一次）
+
+个人号用于读取评论区、-r 强制下载与 /range 区间转发（原生转发由个人号执行）。机器人号不需要任何登录操作；个人号只需在装机后登录一次，登录状态保存在程序目录的 `tdlib/user` 下，之后重启自动复用。
+
+```bash
+# 1. 先停服务（TDLib 数据库同一时间只能被一个进程打开）
+systemctl stop tg-media-bot
+
+# 2. 运行登录脚本，按提示输入手机号（带国家码）、验证码、两步验证密码
+/root/tg_media_bot/venv/bin/python /root/tg_media_bot/td_login.py
+
+# 3. 再启动服务
+systemctl start tg-media-bot
+```
+
+登录完成后，在频道帖子链接后加空格和 -c（如 https://t.me/channel/123 -c），机器人才会读取该帖子评论区（关联讨论群）里的全部媒体，一并转存到目标频道（只处理帖子下的一级评论，评论是媒体组时整组转存）；不加 -c 时只转帖子本身，不检测评论区。如果个人号未加入该讨论群、无法读取评论区，机器人会单独发送一条消息说明失败原因；帖子本身不受影响，照常转存。
 
 ---
 
@@ -178,10 +199,10 @@ systemctl disable tg-media-bot
 rm /etc/systemd/system/tg-media-bot.service
 systemctl daemon-reload
 
-# 删除程序目录
+# 删除程序目录（个人号的 TDLib 登录状态也在此目录的 tdlib/ 下，删了重装要重新登录）
 rm -rf /root/tg_media_bot
 
-#（可选）备份配置后再删：配置里含 token 和个人号 session，删了重装要重新填
+#（可选）备份配置后再删：配置里含 token，删了重装要重新填
 cp /etc/tg-media-bot/config.json /root/config-backup.json
 rm -rf /etc/tg-media-bot
 ```
@@ -236,6 +257,10 @@ ps aux | grep '[t]elegram_media_bot.py'
 ls -la /root/tg_media_bot/venv/bin/python
 ```
 
+### 个人号显示未登录
+
+机器人的总状态消息里有 ⚡ TDLib 状态行：机器人号✅/个人号✅ 表示双号就绪；个人号显示⚠️未登录时，按上方「个人号登录」一节停服务跑一次 `td_login.py` 再启动即可。
+
 ---
 
 ## 常用命令速记
@@ -260,15 +285,6 @@ systemctl disable tg-media-bot
 ```
 
 ---
-tg登录（账号模式）（可选-用于转载评论区媒体）
-/root/tg_media_bot/venv/bin/python /root/tg_media_bot/telegram_media_bot.py --login-user
-
-启用账号模式后，在频道帖子链接后加空格和 -c（如 https://t.me/channel/123 -c），机器人才会读取该帖子评论区（关联讨论群）里的全部媒体，一并转存到目标频道（只处理帖子下的一级评论，评论是媒体组时整组转存）；不加 -c 时只转帖子本身，不检测评论区。如果个人号未加入该讨论群、无法读取评论区，机器人会单独发送一条消息说明失败原因；帖子本身不受影响，照常转存。
----
-TDLib 高速下载（可选-用于个人号下载加速）
-/root/tg_media_bot/venv/bin/python /root/tg_media_bot/td_login.py
-
-机器人下载 TG 文件默认走 TDLib（Telegram 官方库），机器人号自动生效、无需操作；个人号需先运行上面这条命令登录一次（输入手机号、验证码、两步验证密码），之后个人号下载也走 TDLib。未登录时个人号自动回退原下载方式，不影响使用。
 ## 注意事项
 
 - ⚠️ 不要把 `API_ID` / `API_HASH` 和 `BOT_TOKEN` 混用
@@ -277,12 +293,13 @@ TDLib 高速下载（可选-用于个人号下载加速）
 - ⚠️ 机器人必须加入源群/频道和目标频道
 - ⚠️ 如需发送媒体，必须给机器人相应权限
 - ⚠️ 修改代码后务必先检查语法，再重启服务
+- ⚠️ /range 区间转发由个人号原生转发，大批量转发公开内容有被举报/受限风险，机器人已内置最低速限速（批 10 条、批间 30 秒、每 200 条冷却 180 秒），不要改大
 
 ---
 
 ## 项目说明
 
-- 本项目默认使用 `MemorySession()`，不依赖本地 session 文件
-- `telegram_media_bot.py` 的业务逻辑保持不变
+- 机器人号与个人号均为 TDLib 客户端（`td_client.py`），登录状态分别存在程序目录的 `tdlib/bot` 与 `tdlib/user` 下
+- `telegram_media_bot.py` 是业务层主程序
 - 安装脚本仅负责部署、配置和服务管理
 - GitHub 仓库：https://github.com/bigcow666/tg-

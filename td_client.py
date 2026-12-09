@@ -1,0 +1,709 @@
+"""TDLib 客户端层（tg- v2）：一个账号一个 TdClient 实例。
+
+只依赖 tdjson（官方 TDLib 的 C 接口绑定）。所有方法收发 TDLib JSON 对象
+（dict），消息 ID 对外用 Telegram 通用编号（即 TDLib id >> 20），
+内部自动换算。
+"""
+
+import asyncio
+import json
+import logging
+import threading
+import time
+from pathlib import Path
+
+try:
+    import tdjson as _tdjson
+except Exception:  # pragma: no cover
+    _tdjson = None
+
+_td_log_configured = False
+
+
+def to_td_message_id(message_id):
+    return int(message_id) << 20
+
+
+def from_td_message_id(td_message_id):
+    return int(td_message_id) >> 20
+
+
+def formatted_text(text):
+    return {"@type": "formattedText", "text": text or "", "entities": []}
+
+
+def input_file_local(path):
+    return {"@type": "inputFileLocal", "path": str(path)}
+
+
+class TdError(Exception):
+    def __init__(self, error):
+        self.code = error.get("code") if isinstance(error, dict) else None
+        self.message = (
+            error.get("message") if isinstance(error, dict) else str(error)
+        )
+        super().__init__(f"TDLib 错误 {self.code}: {self.message}")
+
+    @property
+    def is_flood(self):
+        return self.code == 429 or "Too Many Requests" in (self.message or "")
+
+    def flood_seconds(self):
+        """从 429 错误信息里解析需要等待的秒数，解析不到返回 None。"""
+        import re
+
+        m = re.search(r"retry after (\d+)", self.message or "", re.I)
+        return int(m.group(1)) if m else None
+
+
+class TdClient:
+    """一个 Telegram 账号的 TDLib 客户端。
+
+    bot_token 给出时按机器人登录；否则按个人号登录（需要数据库里已有
+    登录状态，或用 login_interactive 在装机时登录一次）。
+    """
+
+    def __init__(self, name, db_dir, api_id, api_hash, bot_token=None):
+        self.name = name
+        self.db_dir = Path(db_dir)
+        self.files_dir = self.db_dir / "files"
+        self.api_id = int(api_id)
+        self.api_hash = api_hash
+        self.bot_token = bot_token
+
+        self.available = False
+        self.needs_login = False
+        self.me = None
+
+        self._client_id = None
+        self._thread = None
+        self._loop = None
+        self._ready = None
+        self._pending = {}          # @extra -> Future
+        self._extra_seq = 0
+        self._file_cbs = {}         # file_id -> cb(file_dict)
+        self._send_waiters = {}     # (chat_id, td_msg_id) -> Future
+        self._send_results = {}     # (chat_id, td_msg_id) -> message/TdError
+        self._update_handlers = []  # fn(update_dict)
+        self._auth_phone = None     # 交互式登录用（装机脚本设置）
+        self._auth_code_cb = None
+        self._auth_password_cb = None
+        self._auth_name_cb = None   # 新号注册时回调返回名字（装机脚本设置）
+        self._closed = False
+
+    # ------------------------------------------------------------ 基础收发
+
+    def _send(self, obj):
+        _tdjson.td_send(self._client_id, json.dumps(obj).encode())
+
+    def _auth_state(self, state):
+        t = state.get("@type")
+        if t == "authorizationStateWaitTdlibParameters":
+            self._send({
+                "@type": "setTdlibParameters",
+                "database_directory": str(self.db_dir),
+                "files_directory": str(self.files_dir),
+                "database_encryption_key": "",
+                "use_file_database": True,
+                "use_chat_info_database": True,
+                "use_message_database": True,
+                "use_secret_chats": False,
+                "api_id": self.api_id,
+                "api_hash": self.api_hash,
+                "system_language_code": "zh-Hans",
+                "device_model": "tg-media-bot",
+                "system_version": "",
+                "application_version": "2.0",
+                "enable_storage_optimizer": True,
+            })
+        elif t == "authorizationStateWaitEncryptionKey":
+            self._send({"@type": "checkDatabaseEncryptionKey",
+                        "encryption_key": ""})
+        elif t == "authorizationStateWaitPhoneNumber":
+            if self.bot_token:
+                self._send({"@type": "checkAuthenticationBotToken",
+                            "token": self.bot_token})
+            elif self._auth_phone:
+                self._send({"@type": "setAuthenticationPhoneNumber",
+                            "phone_number": self._auth_phone})
+            else:
+                self._finish_start(False, needs_login=True)
+        elif t == "authorizationStateWaitCode":
+            if self._auth_code_cb is not None:
+                code = self._auth_code_cb()
+                self._send({"@type": "checkAuthenticationCode", "code": code})
+            else:
+                self._finish_start(False, needs_login=True)
+        elif t == "authorizationStateWaitPassword":
+            if self._auth_password_cb is not None:
+                pw = self._auth_password_cb()
+                self._send({"@type": "checkAuthenticationPassword",
+                            "password": pw})
+            else:
+                self._finish_start(False, needs_login=True)
+        elif t == "authorizationStateWaitRegistration":
+            if self._auth_name_cb is not None:
+                first, last = self._auth_name_cb()
+                self._send({"@type": "registerUser",
+                            "first_name": first,
+                            "last_name": last,
+                            "disable_notification": False})
+            else:
+                self._finish_start(False, needs_login=True)
+        elif t == "authorizationStateReady":
+            self._send({"@type": "getMe", "@extra": "td-self-me"})
+            self._finish_start(True)
+        elif t in ("authorizationStateClosed", "authorizationStateLoggingOut"):
+            self.available = False
+
+    def _finish_start(self, ok, needs_login=False):
+        self.available = ok
+        self.needs_login = needs_login
+        if needs_login:
+            logging.warning(
+                "TDLib(%s) 未登录：需要先完成一次个人号登录", self.name)
+        elif ok:
+            logging.info("TDLib(%s) 已就绪", self.name)
+        if self._ready is not None and not self._ready.is_set():
+            loop = self._loop
+            if loop is not None:
+                loop.call_soon_threadsafe(self._ready.set)
+
+    def _dispatch(self, update):
+        t = update.get("@type")
+        if t == "updateFile":
+            f = update.get("file") or {}
+            cb = self._file_cbs.get(f.get("id"))
+            if cb is not None:
+                try:
+                    cb(f)
+                except Exception:
+                    pass
+            return
+        if t in ("updateMessageSendSucceeded", "updateMessageSendFailed"):
+            msg = update.get("message") or {}
+            chat_id = msg.get("chat_id")
+            old_id = update.get("old_message_id")
+            if t == "updateMessageSendSucceeded":
+                outcome = msg
+            else:
+                outcome = TdError(update.get("error") or {})
+            fut = None
+            for key in ((chat_id, msg.get("id")), (chat_id, old_id)):
+                if key in self._send_waiters:
+                    fut = self._send_waiters.pop(key)
+                    break
+            if fut is not None:
+                if isinstance(outcome, TdError):
+                    self._resolve(fut, None, outcome)
+                else:
+                    self._resolve(fut, outcome)
+            else:
+                # 发送方还没来得及登记等待者：先把结果存下，登记时直接取
+                for key in ((chat_id, msg.get("id")), (chat_id, old_id)):
+                    if key[1] is not None:
+                        self._send_results[key] = outcome
+            return
+        for fn in self._update_handlers:
+            try:
+                fn(update)
+            except Exception:
+                logging.exception("TDLib(%s) update handler failed", self.name)
+
+    def _resolve(self, fut, result, error=None):
+        if fut is None or fut.done():
+            return
+        loop = self._loop
+        if loop is None:
+            return
+
+        def _do():
+            if fut.done():
+                return
+            if error is not None:
+                fut.set_exception(error)
+            else:
+                fut.set_result(result)
+
+        loop.call_soon_threadsafe(_do)
+
+    def _recv_loop(self):
+        while not self._closed:
+            raw = _tdjson.td_receive(self._client_id, 1.0)
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw.decode())
+            except Exception:
+                continue
+            t = obj.get("@type")
+            if t == "updateAuthorizationState":
+                state = obj.get("state") or {}
+                self._auth_state(state)
+                if state.get("@type") == "authorizationStateClosed":
+                    break
+                continue
+            extra = obj.get("@extra")
+            if extra == "td-self-me" and t == "user":
+                self.me = obj
+                continue
+            if extra is not None and extra in self._pending:
+                fut = self._pending.pop(extra)
+                if t == "error":
+                    self._resolve(fut, None, TdError(obj))
+                else:
+                    self._resolve(fut, obj)
+                continue
+            if t and t.startswith("update"):
+                self._dispatch(obj)
+                continue
+            # 其余响应（如 close 的 ok）忽略
+
+    # ------------------------------------------------------------ 生命周期
+
+    async def start(self, timeout=60):
+        """启动并完成授权。个人号未登录时返回 False（needs_login=True）。"""
+        global _td_log_configured
+        if _tdjson is None:
+            raise RuntimeError("未安装 tdjson")
+        if self._thread is not None:
+            return self.available
+        if not _td_log_configured:
+            _td_log_configured = True
+            try:
+                _tdjson.td_execute(json.dumps({
+                    "@type": "setLogVerbosityLevel", "new_verbosity_level": 1,
+                }).encode())
+            except Exception:
+                pass
+        self._loop = asyncio.get_running_loop()
+        self._ready = asyncio.Event()
+        self.db_dir.mkdir(parents=True, exist_ok=True)
+        self.files_dir.mkdir(parents=True, exist_ok=True)
+        self._client_id = _tdjson.td_create_client_id()
+        self._thread = threading.Thread(
+            target=self._recv_loop, name=f"td-{self.name}", daemon=True)
+        self._thread.start()
+        self._send({"@type": "getAuthorizationState"})
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logging.error("TDLib(%s) 启动超时", self.name)
+            return False
+        return self.available
+
+    def close(self):
+        if self._client_id is None or _tdjson is None:
+            return
+        self._closed = True
+        try:
+            self._send({"@type": "close"})
+        except Exception:
+            pass
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+
+    def on_update(self, fn):
+        self._update_handlers.append(fn)
+
+    # ------------------------------------------------------------ 通用调用
+
+    async def call(self, obj, timeout=60):
+        if not self.available and self._client_id is None:
+            raise TdError({"code": 0, "message": "client not started"})
+        self._extra_seq += 1
+        extra = f"td-{self.name}-{self._extra_seq}"
+        fut = self._loop.create_future()
+        self._pending[extra] = fut
+        payload = dict(obj)
+        payload["@extra"] = extra
+        self._send(payload)
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._pending.pop(extra, None)
+            raise TdError({"code": 0, "message": f"call timeout: {obj.get('@type')}"})
+
+    # ------------------------------------------------------------ 会话/消息
+
+    async def ensure_chat(self, chat_id, username=None):
+        """让 TDLib 先认识这个会话（没见过的会话直接取消息会报
+        Chat not found）：先直接查，不行按用户名搜公开会话，
+        再不行拉一次会话列表载入。"""
+        try:
+            return await self.call(
+                {"@type": "getChat", "chat_id": chat_id}, timeout=30)
+        except Exception:
+            pass
+        if username:
+            try:
+                return await self.call(
+                    {"@type": "searchPublicChat", "username": username},
+                    timeout=30)
+            except Exception:
+                pass
+        try:
+            await self.call(
+                {"@type": "getChats",
+                 "chat_list": {"@type": "chatListMain"}, "limit": 500},
+                timeout=30)
+        except Exception:
+            pass
+        return await self.call(
+            {"@type": "getChat", "chat_id": chat_id}, timeout=30)
+
+    async def get_chat(self, chat_id):
+        return await self.call({"@type": "getChat", "chat_id": chat_id})
+
+    async def get_message(self, chat_id, message_id):
+        """message_id 用通用编号，内部换算。返回 TDLib message 对象。"""
+        return await self.call({
+            "@type": "getMessage",
+            "chat_id": chat_id,
+            "message_id": to_td_message_id(message_id),
+        })
+
+    async def get_messages(self, chat_id, message_ids):
+        res = await self.call({
+            "@type": "getMessages",
+            "chat_id": chat_id,
+            "message_ids": [to_td_message_id(m) for m in message_ids],
+        })
+        return res.get("messages") or []
+
+    async def get_chat_history(self, chat_id, from_message_id=0, limit=100,
+                               offset=0):
+        """from_message_id 用通用编号（0 表示从最新开始）。"""
+        res = await self.call({
+            "@type": "getChatHistory",
+            "chat_id": chat_id,
+            "from_message_id": to_td_message_id(from_message_id)
+            if from_message_id else 0,
+            "offset": offset,
+            "limit": limit,
+            "only_local": False,
+        })
+        return res.get("messages") or []
+
+    async def get_message_thread(self, chat_id, message_id):
+        """取频道帖的评论线程信息（含讨论组 chat_id 与 thread 根消息）。"""
+        return await self.call({
+            "@type": "getMessageThread",
+            "chat_id": chat_id,
+            "message_id": to_td_message_id(message_id),
+        })
+
+    async def get_thread_history(self, thread_chat_id, thread_message_id,
+                                 limit=100, from_message_id=0):
+        """thread_message_id 用通用编号（getMessageThread 返回的
+        message_thread_id 换算后传入）。"""
+        res = await self.call({
+            "@type": "getMessageThreadHistory",
+            "chat_id": thread_chat_id,
+            "message_id": to_td_message_id(thread_message_id),
+            "from_message_id": to_td_message_id(from_message_id)
+            if from_message_id else 0,
+            "offset": 0,
+            "limit": limit,
+        })
+        return res.get("messages") or []
+
+    # ------------------------------------------------------------ 下载
+
+    async def download(self, chat_id, message_id, progress_cb=None):
+        """下载一条消息的媒体，返回本地文件 Path。
+
+        progress_cb(downloaded, total)。失败抛 TdError。
+        """
+        msg = await self.get_message(chat_id, message_id)
+        file_obj = extract_file(msg)
+        if file_obj is None:
+            raise TdError({"code": 0, "message": "message has no file"})
+        file_id = file_obj["id"]
+        total = file_obj.get("size") or 0
+        done = asyncio.get_running_loop().create_future()
+        state = {"path": None}
+
+        def _cb(f):
+            local = f.get("local") or {}
+            if progress_cb is not None:
+                try:
+                    progress_cb(local.get("downloaded_size") or 0,
+                                f.get("size") or total)
+                except Exception:
+                    pass
+            if local.get("is_downloading_completed"):
+                state["path"] = local.get("path")
+                loop = self._loop
+
+                def _complete():
+                    if not done.done():
+                        done.set_result(state["path"])
+
+                if loop is not None:
+                    loop.call_soon_threadsafe(_complete)
+
+        self._file_cbs[file_id] = _cb
+        try:
+            res = await self.call({
+                "@type": "downloadFile",
+                "file_id": file_id,
+                "priority": 32,
+                "offset": 0,
+                "limit": 0,
+                "synchronous": False,
+            })
+            local = res.get("local") or {}
+            if local.get("is_downloading_completed"):
+                return Path(local["path"])
+            await asyncio.wait_for(done, timeout=3600)
+            return Path(state["path"])
+        finally:
+            self._file_cbs.pop(file_id, None)
+
+    # ------------------------------------------------------------ 发送
+
+    def _register_send_waiter(self, msg):
+        fut = asyncio.get_running_loop().create_future()
+        self._send_waiters[(msg.get("chat_id"), msg.get("id"))] = fut
+        return fut
+
+    async def _send_and_wait(self, obj, timeout=7200):
+        """发送并等 updateMessageSendSucceeded；返回最终 message 对象。"""
+        res = await self.call(obj)
+        state = (res.get("sending_state") or {}).get("@type")
+        if state != "messageSendingStatePending":
+            return res
+        key = (res.get("chat_id"), res.get("id"))
+        # 成功/失败更新可能比这里先到（已存进 _send_results），先查再登记，
+        # 登记后再查一次，整段同步执行不留竞态窗口
+        cached = self._send_results.pop(key, None)
+        if cached is None:
+            fut = self._register_send_waiter(res)
+            cached = self._send_results.pop(key, None)
+            if cached is not None:
+                self._send_waiters.pop(key, None)
+        if cached is not None:
+            if isinstance(cached, TdError):
+                raise cached
+            return cached
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            raise TdError({"code": 0, "message": "send timeout"})
+
+    async def send_text(self, chat_id, text, reply_to_message_id=None,
+                        disable_preview=True):
+        content = {
+            "@type": "inputMessageText",
+            "text": formatted_text(text),
+            "link_preview_options": {
+                "@type": "linkPreviewOptions", "is_disabled": disable_preview},
+            "disable_web_page_preview": disable_preview,
+            "clear_draft": False,
+        }
+        obj = {
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "input_message_content": content,
+        }
+        if reply_to_message_id:
+            obj["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "chat_id": chat_id,
+                "message_id": to_td_message_id(reply_to_message_id),
+            }
+        return await self.call(obj)
+
+    async def edit_text(self, chat_id, message_id, text,
+                        disable_preview=True):
+        return await self.call({
+            "@type": "editMessageText",
+            "chat_id": chat_id,
+            "message_id": to_td_message_id(message_id),
+            "input_message_content": {
+                "@type": "inputMessageText",
+                "text": formatted_text(text),
+                "link_preview_options": {
+                    "@type": "linkPreviewOptions",
+                    "is_disabled": disable_preview},
+                "disable_web_page_preview": disable_preview,
+                "clear_draft": False,
+            },
+        })
+
+    async def delete_messages(self, chat_id, message_ids, revoke=True):
+        return await self.call({
+            "@type": "deleteMessages",
+            "chat_id": chat_id,
+            "message_ids": [to_td_message_id(m) for m in message_ids],
+            "revoke": revoke,
+        })
+
+    async def send_content(self, chat_id, content, reply_to_message_id=None):
+        obj = {
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "input_message_content": content,
+        }
+        if reply_to_message_id:
+            obj["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "chat_id": chat_id,
+                "message_id": to_td_message_id(reply_to_message_id),
+            }
+        return await self._send_and_wait(obj)
+
+    async def send_album(self, chat_id, contents, reply_to_message_id=None):
+        obj = {
+            "@type": "sendMessageAlbum",
+            "chat_id": chat_id,
+            "input_message_contents": contents,
+        }
+        if reply_to_message_id:
+            obj["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "chat_id": chat_id,
+                "message_id": to_td_message_id(reply_to_message_id),
+            }
+        return await self.call(obj)
+
+    async def wait_message_sent(self, msg, timeout=7200):
+        """等一条已发出（pending）消息的发送结果，返回最终 message。
+
+        与 _send_and_wait 共用同一套等待者/结果缓存机制，供
+        sendMessageAlbum 等批量发送在拿到消息列表后逐个确认结果。
+        """
+        state = (msg.get("sending_state") or {}).get("@type")
+        if state != "messageSendingStatePending":
+            return msg
+        key = (msg.get("chat_id"), msg.get("id"))
+        cached = self._send_results.pop(key, None)
+        if cached is None:
+            fut = self._register_send_waiter(msg)
+            cached = self._send_results.pop(key, None)
+            if cached is not None:
+                self._send_waiters.pop(key, None)
+        if cached is not None:
+            if isinstance(cached, TdError):
+                raise cached
+            return cached
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            raise TdError({"code": 0, "message": "send timeout"})
+
+    async def forward_messages(self, to_chat_id, from_chat_id, message_ids,
+                               send_copy=False, remove_caption=False,
+                               message_thread_id=None):
+        """原生转发（message_ids 用通用编号）。返回发出的 message 列表。
+
+        message_thread_id 用通用编号：转发进某个消息线程（频道评论区）
+        时传入目标帖线程根 ID（getMessageThread 的 message_thread_id）。
+        """
+        obj = {
+            "@type": "forwardMessages",
+            "chat_id": to_chat_id,
+            "from_chat_id": from_chat_id,
+            "message_ids": [to_td_message_id(m) for m in message_ids],
+            "options": {
+                "@type": "messageSendOptions",
+                "disable_notification": False,
+                "from_background": False,
+                "protect_content": False,
+            },
+            "send_copy": send_copy,
+            "remove_caption": remove_caption,
+        }
+        if message_thread_id:
+            obj["message_thread_id"] = to_td_message_id(message_thread_id)
+        res = await self.call(obj)
+        return res.get("messages") or []
+
+
+# ------------------------------------------------------------ 内容构造/提取
+
+def make_file_content(kind, path, caption="", **meta):
+    """按 kind 构造 inputMessage* 内容。meta 可含 duration/width/height/
+    title/performer 等（由上层用 ffprobe/hachoir 提取后传入）。"""
+    cap = formatted_text(caption)
+    f = input_file_local(path)
+    if kind == "photo":
+        return {"@type": "inputMessagePhoto", "photo": f, "caption": cap,
+                "width": meta.get("width", 0), "height": meta.get("height", 0)}
+    if kind == "video":
+        return {"@type": "inputMessageVideo", "video": f, "caption": cap,
+                "duration": meta.get("duration", 0),
+                "width": meta.get("width", 0), "height": meta.get("height", 0),
+                "supports_streaming": True}
+    if kind == "audio":
+        return {"@type": "inputMessageAudio", "audio": f, "caption": cap,
+                "duration": meta.get("duration", 0),
+                "title": meta.get("title", ""),
+                "performer": meta.get("performer", "")}
+    if kind == "animation":
+        return {"@type": "inputMessageAnimation", "animation": f,
+                "caption": cap, "duration": meta.get("duration", 0),
+                "width": meta.get("width", 0), "height": meta.get("height", 0)}
+    if kind == "voice":
+        return {"@type": "inputMessageVoiceNote", "voice_note": f,
+                "caption": cap, "duration": meta.get("duration", 0)}
+    if kind == "video_note":
+        return {"@type": "inputMessageVideoNote", "video_note": f,
+                "duration": meta.get("duration", 0),
+                "length": meta.get("length", 0)}
+    if kind == "sticker":
+        return {"@type": "inputMessageSticker", "sticker": f,
+                "width": meta.get("width", 0), "height": meta.get("height", 0),
+                "emoji": meta.get("emoji", "")}
+    return {"@type": "inputMessageDocument", "document": f, "caption": cap,
+            "disable_content_type_detection": False}
+
+
+def extract_file(message):
+    """从 TDLib message 的 content 里取出可下载的 file 对象（或 None）。"""
+    content = message.get("content") or {}
+    t = content.get("@type")
+    simple = {
+        "messageDocument": "document",
+        "messageVideo": "video",
+        "messageAudio": "audio",
+        "messageAnimation": "animation",
+        "messageVoiceNote": "voice_note",
+        "messageVideoNote": "video_note",
+        "messageSticker": "sticker",
+    }
+    if t in simple:
+        holder = content.get(simple[t]) or {}
+        return holder.get("file")
+    if t == "messagePhoto":
+        sizes = (content.get("photo") or {}).get("sizes") or []
+        if sizes:
+            return (sizes[-1].get("photo") or {})
+    return None
+
+
+def content_kind(message):
+    """message content -> 内部 kind 名（与 make_file_content 对齐）。"""
+    t = (message.get("content") or {}).get("@type")
+    return {
+        "messageDocument": "document",
+        "messageVideo": "video",
+        "messageAudio": "audio",
+        "messageAnimation": "animation",
+        "messageVoiceNote": "voice",
+        "messageVideoNote": "video_note",
+        "messageSticker": "sticker",
+        "messagePhoto": "photo",
+        "messageText": "text",
+    }.get(t, "unknown")
+
+
+def content_caption(message):
+    content = message.get("content") or {}
+    cap = content.get("caption") or {}
+    if cap.get("text"):
+        return cap["text"]
+    if content.get("@type") == "messageText":
+        return (content.get("text") or {}).get("text", "")
+    return ""

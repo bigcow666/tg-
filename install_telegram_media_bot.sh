@@ -8,7 +8,7 @@ SERVICE="/etc/systemd/system/tg-media-bot.service"
 CONFIG="/etc/tg-media-bot/config.json"
 
 echo "=========================================="
-echo " Telegram Media Bot - 一键部署脚本"
+echo " Telegram Media Bot - 一键部署脚本（v2 全 TDLib）"
 echo "=========================================="
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -35,8 +35,6 @@ def grab(pattern, default=None):
 api_id = grab(r'^API_ID = (\d+)')
 api_hash = grab(r'^API_HASH = "([^"]*)"')
 bot_token = grab(r'^BOT_TOKEN = "([^"]*)"')
-enable_user = grab(r'^ENABLE_USER_LOGIN = (True|False)', 'False')
-session = grab(r'^USER_SESSION_STRING = "([^"]*)"', '')
 target = grab(r'^DEFAULT_TARGET_CHAT_ID = (-?\d+)')
 cache_gb = grab(r'^MAX_CACHE_GB = (\d+)', '10')
 users_block = grab(r'ALLOWED_USERS = \{([^}]*)\}', '')
@@ -53,8 +51,6 @@ config = {
     'API_ID': int(api_id),
     'API_HASH': api_hash,
     'BOT_TOKEN': bot_token,
-    'ENABLE_USER_LOGIN': enable_user == 'True',
-    'USER_SESSION_STRING': session,
     'ALLOWED_USERS': [int(u) for u in users],
     'DEFAULT_TARGET_CHAT_ID': int(target),
     'MAX_CACHE_GB': int(cache_gb),
@@ -63,14 +59,15 @@ with open(config_path, 'w', encoding='utf-8') as f:
     json.dump(config, f, ensure_ascii=False, indent=2)
     f.write('\n')
 print('✓ 旧配置已迁移到 ' + config_path)
+print('注意：v2 已取消 StringSession，个人号改为安装后运行 td_login.py 登录一次（见部署结尾提示）。')
 MIGRATE_PY
         if [ -f "$CONFIG" ]; then
             chmod 600 "$CONFIG"
         fi
     fi
 # <<< 修改结束
-# 直接下载仓库文件（不用 git）：机器人本体、安装脚本、README、配置模板
-for f in telegram_media_bot.py td_login.py install_telegram_media_bot.sh README.md config.example.json; do
+# 直接下载仓库文件（不用 git）：机器人本体、TDLib 客户端、登录工具、安装脚本、README、配置模板
+for f in telegram_media_bot.py td_client.py td_login.py install_telegram_media_bot.sh README.md config.example.json; do
     curl -fsSL -o "$APP_DIR/$f" "https://raw.githubusercontent.com/bigcow666/tg-/main/$f"
 done
 
@@ -100,8 +97,6 @@ fi
 
 echo "[5/10] 安装 Python 依赖..."
 "$VENV/bin/pip" install --upgrade \
-    "telethon==1.45.0" \
-    cryptg \
     pillow \
     hachoir \
     aiohttp \
@@ -111,8 +106,6 @@ echo "[5/10] 安装 Python 依赖..."
 echo "[6/10] 检查环境..."
 "$VENV/bin/python" - <<'PY'
 import sys
-import telethon
-import cryptg
 import PIL
 import hachoir
 import aiohttp
@@ -122,8 +115,6 @@ import importlib.metadata
 
 print("Python   :", sys.version.split()[0])
 print("tdjson   :", importlib.metadata.version("tdjson"))
-print("Telethon :", telethon.__version__)
-print("cryptg   : OK")
 print("Pillow   :", PIL.__version__)
 print("hachoir  : OK")
 print("aiohttp  :", aiohttp.__version__)
@@ -256,6 +247,22 @@ echo "[8/10] 写入配置文件..."
 
 if [ "$SKIP_CONFIG" = "1" ]; then
     echo "✓ 沿用已有配置文件 $CONFIG，未修改"
+    # v2 已取消 StringSession：旧配置里若残留相关键，清掉并明确提示
+    "$VENV/bin/python" - "$CONFIG" <<'CLEAN_PY' || true
+import json, sys
+path = sys.argv[1]
+with open(path, encoding='utf-8') as f:
+    cfg = json.load(f)
+removed = [k for k in ('ENABLE_USER_LOGIN', 'USER_SESSION_STRING') if k in cfg]
+for k in removed:
+    del cfg[k]
+if removed:
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write('\n')
+    print('注意：v2 已取消 StringSession，已从旧配置移除 ' + ', '.join(removed) +
+          '；个人号改为运行 td_login.py 登录一次（见部署结尾提示）。')
+CLEAN_PY
 else
     # >>> 修改开始：配置写入 /etc 下独立的 config.json，不再修改机器人代码
     mkdir -p "$(dirname "$CONFIG")"
@@ -269,8 +276,6 @@ config = {
     'API_ID': $API_ID,
     'API_HASH': "$API_HASH",
     'BOT_TOKEN': "$BOT_TOKEN",
-    'ENABLE_USER_LOGIN': False,
-    'USER_SESSION_STRING': "",
     'ALLOWED_USERS': users,
     'DEFAULT_TARGET_CHAT_ID': $TARGET_CHAT_ID,
     'MAX_CACHE_GB': $MAX_CACHE_GB,
@@ -288,6 +293,7 @@ fi
 
 echo "[9/10] 检查机器人代码..."
 "$VENV/bin/python" -m py_compile "$APP"
+"$VENV/bin/python" -m py_compile "$APP_DIR/td_client.py"
 "$VENV/bin/python" -m py_compile "$APP_DIR/td_login.py"
 if [ -f "$CONFIG" ]; then
     "$VENV/bin/python" -m json.tool "$CONFIG" > /dev/null
@@ -348,7 +354,7 @@ echo ""
 systemctl --no-pager --full status tg-media-bot
 
 echo ""
-echo "⏳ 检查 TDLib 高速下载状态..."
+echo "⏳ 检查 TDLib 状态..."
 MAIN_PID=$(systemctl show -p MainPID --value tg-media-bot)
 TD_BOT_OK=0; TD_USER_OK=0; TD_USER_NOLOGIN=0
 for i in $(seq 1 10); do
@@ -363,17 +369,20 @@ for i in $(seq 1 10); do
 done
 
 echo ""
-echo "🚀 TDLib 高速下载状态："
+echo "🚀 TDLib 状态："
 if [ "$TD_BOT_OK" = "1" ]; then
-    echo "  机器人号：✅ 已就绪（下载走 TDLib）"
+    echo "  机器人号：✅ 已就绪"
 else
-    echo "  机器人号：⚠️ 未就绪（暂时走原下载方式，详情查日志：journalctl -u tg-media-bot | grep TDLib）"
+    echo "  机器人号：⚠️ 未就绪（详情查日志：journalctl -u tg-media-bot | grep TDLib）"
 fi
 if [ "$TD_USER_OK" = "1" ]; then
-    echo "  个人号：✅ 已就绪（下载走 TDLib）"
+    echo "  个人号：✅ 已就绪"
 elif [ "$TD_USER_NOLOGIN" = "1" ]; then
-    echo "  个人号：⚠️ 未登录，运行一次下面这条命令登录后生效："
+    echo "  个人号：⚠️ 未登录。个人号用于评论区、-r 强制下载与 /range 区间转发，"
+    echo "  首次使用前先停服务、运行一次下面这条命令登录（手机号+验证码），再启动服务："
+    echo "    systemctl stop tg-media-bot"
     echo "    /root/tg_media_bot/venv/bin/python /root/tg_media_bot/td_login.py"
+    echo "    systemctl start tg-media-bot"
 else
-    echo "  个人号：未启用（未开启个人号时属正常）"
+    echo "  个人号：未启用（被其他进程占用或启动未就绪，详情查日志）"
 fi
