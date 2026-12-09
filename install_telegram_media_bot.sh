@@ -100,7 +100,7 @@ echo "[5/10] 安装 Python 依赖..."
     pillow \
     hachoir \
     aiohttp \
-    tdjson \
+    "tdjson==1.8.72" \
     "yt-dlp[default,curl-cffi]"
 
 echo "[6/10] 检查环境..."

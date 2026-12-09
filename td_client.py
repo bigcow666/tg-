@@ -19,6 +19,44 @@ except Exception:  # pragma: no cover
 
 _td_log_configured = False
 
+# tdjson 的 td_receive 是全局队列（签名 td_receive(timeout)，不带 client_id），
+# 且不允许两个线程同时调用。所以全进程只起一个接收线程，
+# 按响应里的 @client_id 把消息分发给对应的 TdClient。
+_RECEIVER = {"thread": None, "clients": {}, "lock": threading.Lock()}
+
+
+def _receiver_loop():
+    while True:
+        try:
+            raw = _tdjson.td_receive(1.0)
+        except Exception:
+            logging.exception("td_receive failed")
+            break
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw.decode())
+        except Exception:
+            continue
+        client = _RECEIVER["clients"].get(obj.get("@client_id"))
+        if client is not None:
+            client._handle_incoming(obj)
+
+
+def _register_client(client):
+    with _RECEIVER["lock"]:
+        _RECEIVER["clients"][client._client_id] = client
+        if _RECEIVER["thread"] is None:
+            th = threading.Thread(
+                target=_receiver_loop, name="td-receiver", daemon=True)
+            th.start()
+            _RECEIVER["thread"] = th
+
+
+def _unregister_client(client_id):
+    with _RECEIVER["lock"]:
+        _RECEIVER["clients"].pop(client_id, None)
+
 
 def to_td_message_id(message_id):
     return int(message_id) << 20
@@ -76,7 +114,7 @@ class TdClient:
         self.me = None
 
         self._client_id = None
-        self._thread = None
+        self._closed_event = None
         self._loop = None
         self._ready = None
         self._pending = {}          # @extra -> Future
@@ -227,37 +265,32 @@ class TdClient:
 
         loop.call_soon_threadsafe(_do)
 
-    def _recv_loop(self):
-        while not self._closed:
-            raw = _tdjson.td_receive(self._client_id, 1.0)
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw.decode())
-            except Exception:
-                continue
-            t = obj.get("@type")
-            if t == "updateAuthorizationState":
-                state = obj.get("state") or {}
-                self._auth_state(state)
-                if state.get("@type") == "authorizationStateClosed":
-                    break
-                continue
-            extra = obj.get("@extra")
-            if extra == "td-self-me" and t == "user":
-                self.me = obj
-                continue
-            if extra is not None and extra in self._pending:
-                fut = self._pending.pop(extra)
-                if t == "error":
-                    self._resolve(fut, None, TdError(obj))
-                else:
-                    self._resolve(fut, obj)
-                continue
-            if t and t.startswith("update"):
-                self._dispatch(obj)
-                continue
-            # 其余响应（如 close 的 ok）忽略
+    def _handle_incoming(self, obj):
+        """全局接收线程按 @client_id 分发到这里的消息处理。"""
+        t = obj.get("@type")
+        if t == "updateAuthorizationState":
+            state = obj.get("authorization_state") or obj.get("state") or {}
+            self._auth_state(state)
+            if state.get("@type") == "authorizationStateClosed":
+                _unregister_client(self._client_id)
+                if self._closed_event is not None:
+                    self._closed_event.set()
+            return
+        extra = obj.get("@extra")
+        if extra == "td-self-me" and t == "user":
+            self.me = obj
+            return
+        if extra is not None and extra in self._pending:
+            fut = self._pending.pop(extra)
+            if t == "error":
+                self._resolve(fut, None, TdError(obj))
+            else:
+                self._resolve(fut, obj)
+            return
+        if t and t.startswith("update"):
+            self._dispatch(obj)
+            return
+        # 其余响应（如 close 的 ok）忽略
 
     # ------------------------------------------------------------ 生命周期
 
@@ -266,7 +299,7 @@ class TdClient:
         global _td_log_configured
         if _tdjson is None:
             raise RuntimeError("未安装 tdjson")
-        if self._thread is not None:
+        if self._client_id is not None:
             return self.available
         if not _td_log_configured:
             _td_log_configured = True
@@ -278,12 +311,11 @@ class TdClient:
                 pass
         self._loop = asyncio.get_running_loop()
         self._ready = asyncio.Event()
+        self._closed_event = threading.Event()
         self.db_dir.mkdir(parents=True, exist_ok=True)
         self.files_dir.mkdir(parents=True, exist_ok=True)
         self._client_id = _tdjson.td_create_client_id()
-        self._thread = threading.Thread(
-            target=self._recv_loop, name=f"td-{self.name}", daemon=True)
-        self._thread.start()
+        _register_client(self)
         self._send({"@type": "getAuthorizationState"})
         try:
             await asyncio.wait_for(self._ready.wait(), timeout=timeout)
@@ -300,8 +332,10 @@ class TdClient:
             self._send({"@type": "close"})
         except Exception:
             pass
-        if self._thread is not None:
-            self._thread.join(timeout=10)
+        if self._closed_event is not None:
+            # 等 TDLib 回 authorizationStateClosed（全局线程会注销本客户端）
+            self._closed_event.wait(timeout=10)
+        _unregister_client(self._client_id)
 
     def on_update(self, fn):
         self._update_handlers.append(fn)
