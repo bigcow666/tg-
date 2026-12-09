@@ -3247,6 +3247,12 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
                 return False
 
         if not msg_has_media(linked_message):
+            logging.warning(
+                "消息无媒体判定：peer=%s msg=%s content=%s via=%s",
+                peer, message_id,
+                (linked_message.get("content") or {}).get("@type"),
+                "user" if source_client is user_td else "bot",
+            )
             # 帖子本身无媒体时，带 -c 的频道帖子仍尝试转存评论区媒体
             if comment_id is None and with_comments:
                 set_job_stage("评论区")
