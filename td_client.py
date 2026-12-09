@@ -547,7 +547,10 @@ class TdClient:
                 "chat_id": chat_id,
                 "message_id": to_td_message_id(reply_to_message_id),
             }
-        return await self.call(obj)
+        # 必须等发送成功再返回：sendMessage 直接返回的是临时 ID 的待发
+        # 消息，成功后 TDLib 会换成正式 ID；存临时 ID 会让后续编辑/删除
+        # 全部报 Message not found（2026-12-09 真机日志证实）。
+        return await self._send_and_wait(obj)
 
     async def edit_text(self, chat_id, message_id, text,
                         disable_preview=True):
@@ -695,21 +698,27 @@ def make_file_content(kind, path, caption="", **meta):
 
 
 def extract_file(message):
-    """从 TDLib message 的 content 里取出可下载的 file 对象（或 None）。"""
+    """从 TDLib message 的 content 里取出可下载的 file 对象（或 None）。
+
+    TDLib 的媒体对象是双层同名结构：文件对象挂在与媒体同名的子字段下，
+    如 messageVideo 是 content["video"]["video"]、messageDocument 是
+    content["document"]["document"]（2026-12-09 真机日志 + 测速脚本证实）。
+    """
     content = message.get("content") or {}
     t = content.get("@type")
-    simple = {
-        "messageDocument": "document",
-        "messageVideo": "video",
-        "messageAudio": "audio",
-        "messageAnimation": "animation",
-        "messageVoiceNote": "voice_note",
-        "messageVideoNote": "video_note",
-        "messageSticker": "sticker",
+    inner = {
+        "messageDocument": ("document", "document"),
+        "messageVideo": ("video", "video"),
+        "messageAudio": ("audio", "audio"),
+        "messageAnimation": ("animation", "animation"),
+        "messageVoiceNote": ("voice_note", "voice"),
+        "messageVideoNote": ("video_note", "video"),
+        "messageSticker": ("sticker", "sticker"),
     }
-    if t in simple:
-        holder = content.get(simple[t]) or {}
-        return holder.get("file")
+    if t in inner:
+        outer, key = inner[t]
+        holder = content.get(outer) or {}
+        return holder.get(key)
     if t == "messagePhoto":
         sizes = (content.get("photo") or {}).get("sizes") or []
         if sizes:

@@ -3953,6 +3953,8 @@ async def failed_handler(event):
         error = str(item.get("error") or "").strip()
         if error:
             lines.append(f"   原因：{error}")
+    lines.append("")
+    lines.append("回复 /retry 编号 重试单条，或 /retry all 全部重试。")
 
     text = "\n".join(lines)
     for start in range(0, len(text), 3800):
