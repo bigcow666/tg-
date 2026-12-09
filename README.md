@@ -264,6 +264,11 @@ tg登录（账号模式）（可选-用于转载评论区媒体）
 /root/tg_media_bot/venv/bin/python /root/tg_media_bot/telegram_media_bot.py --login-user
 
 启用账号模式后，在频道帖子链接后加空格和 -c（如 https://t.me/channel/123 -c），机器人才会读取该帖子评论区（关联讨论群）里的全部媒体，一并转存到目标频道（只处理帖子下的一级评论，评论是媒体组时整组转存）；不加 -c 时只转帖子本身，不检测评论区。如果个人号未加入该讨论群、无法读取评论区，机器人会单独发送一条消息说明失败原因；帖子本身不受影响，照常转存。
+---
+TDLib 高速下载（可选-用于个人号下载加速）
+/root/tg_media_bot/venv/bin/python /root/tg_media_bot/td_login.py
+
+机器人下载 TG 文件默认走 TDLib（Telegram 官方库），机器人号自动生效、无需操作；个人号需先运行上面这条命令登录一次（输入手机号、验证码、两步验证密码），之后个人号下载也走 TDLib。未登录时个人号自动回退原下载方式，不影响使用。
 ## 注意事项
 
 - ⚠️ 不要把 `API_ID` / `API_HASH` 和 `BOT_TOKEN` 混用

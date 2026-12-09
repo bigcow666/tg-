@@ -70,7 +70,7 @@ MIGRATE_PY
     fi
 # <<< 修改结束
 # 直接下载仓库文件（不用 git）：机器人本体、安装脚本、README、配置模板
-for f in telegram_media_bot.py install_telegram_media_bot.sh README.md config.example.json; do
+for f in telegram_media_bot.py td_login.py install_telegram_media_bot.sh README.md config.example.json; do
     curl -fsSL -o "$APP_DIR/$f" "https://raw.githubusercontent.com/bigcow666/tg-/main/$f"
 done
 
@@ -105,6 +105,7 @@ echo "[5/10] 安装 Python 依赖..."
     pillow \
     hachoir \
     aiohttp \
+    tdjson \
     "yt-dlp[default,curl-cffi]"
 
 echo "[6/10] 检查环境..."
@@ -117,8 +118,10 @@ import hachoir
 import aiohttp
 import yt_dlp
 import curl_cffi
+import importlib.metadata
 
 print("Python   :", sys.version.split()[0])
+print("tdjson   :", importlib.metadata.version("tdjson"))
 print("Telethon :", telethon.__version__)
 print("cryptg   : OK")
 print("Pillow   :", PIL.__version__)
@@ -285,6 +288,7 @@ fi
 
 echo "[9/10] 检查机器人代码..."
 "$VENV/bin/python" -m py_compile "$APP"
+"$VENV/bin/python" -m py_compile "$APP_DIR/td_login.py"
 if [ -f "$CONFIG" ]; then
     "$VENV/bin/python" -m json.tool "$CONFIG" > /dev/null
 fi

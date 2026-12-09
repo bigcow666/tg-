@@ -10,6 +10,7 @@ import shutil
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextvars import ContextVar
@@ -1900,6 +1901,345 @@ def get_display_name(message, fallback=None):
     return fallback or f"媒体_{getattr(message, 'id', 'unknown')}"
 
 
+# ============================================================
+# TDLib 高速下载引擎（Telegram 官方库）
+#
+# 机器人号、个人号各一个 TDLib 实例，只负责下载 TG 文件：
+# Telethon 侧决定用哪个号下，这里就用对应号的 TDLib 去下。
+# TDLib 不可用（未装 tdjson、个人号未登录等）或下载失败时，
+# download_message_parallel 自动回退原 Telethon 下载路径。
+# 个人号 TDLib 需先运行一次 td_login.py 完成登录。
+# ============================================================
+TDLIB_ROOT = BASE_DIR / "tdlib"
+
+try:
+    import tdjson as _tdjson
+except Exception:
+    _tdjson = None
+
+_td_log_configured = False
+_td_import_warned = False
+
+
+def _td_extract_file(td_message):
+    """从 TDLib 的 message 对象里取出可下载文件，返回 (file_id, size) 或 None。"""
+    content = td_message.get("content") or {}
+    ctype = content.get("@type")
+    file_obj = None
+    try:
+        if ctype == "messageDocument":
+            file_obj = content["document"]["document"]
+        elif ctype == "messageVideo":
+            file_obj = content["video"]["video"]
+        elif ctype == "messageAudio":
+            file_obj = content["audio"]["audio"]
+        elif ctype == "messageAnimation":
+            file_obj = content["animation"]["animation"]
+        elif ctype == "messageVoiceNote":
+            file_obj = content["voice_note"]["voice"]
+        elif ctype == "messageVideoNote":
+            file_obj = content["video_note"]["video"]
+        elif ctype == "messageSticker":
+            file_obj = content["sticker"]["sticker"]
+        elif ctype == "messagePhoto":
+            sizes = content["photo"]["sizes"]
+            if sizes:
+                file_obj = sizes[-1]["photo"]
+    except Exception:
+        return None
+    if not file_obj:
+        return None
+    return file_obj["id"], file_obj.get("size", 0)
+
+
+class TdLibEngine:
+    """一个账号的 TDLib 下载实例：后台线程收更新，asyncio 侧发请求。"""
+
+    def __init__(self, kind):
+        # kind: "bot"（机器人 token 登录）/ "user"（个人号，靠 td_login.py 预先登录）
+        self.kind = kind
+        self.db_dir = TDLIB_ROOT / kind
+        self._client_id = None
+        self._thread = None
+        self._loop = None
+        self._ready = None
+        self._pending = {}        # @extra -> asyncio.Future
+        self._extra_seq = 0
+        self._file_done = {}      # file_id -> asyncio.Future（完成时置为 file 对象）
+        self._file_progress = {}  # file_id -> callable(downloaded, total)
+        self._available = False
+        self._download_lock = asyncio.Lock()
+
+    # ---------- 后台线程 ----------
+    def _send_raw(self, obj):
+        _tdjson.td_send(self._client_id, json.dumps(obj).encode())
+
+    def _thread_main(self):
+        self.db_dir.mkdir(parents=True, exist_ok=True)
+        (self.db_dir / "files").mkdir(parents=True, exist_ok=True)
+        self._client_id = _tdjson.td_create_client_id()
+        self._send_raw({"@type": "getAuthorizationState", "@extra": "kick"})
+        while True:
+            raw = _tdjson.td_receive(2.0)
+            if not raw:
+                continue
+            try:
+                update = json.loads(raw)
+            except Exception:
+                continue
+            try:
+                self._handle(update)
+            except Exception:
+                logging.exception("TDLib(%s) 处理更新出错", self.kind)
+
+    def _handle(self, update):
+        extra = update.get("@extra")
+        if extra is not None:
+            fut = self._pending.pop(str(extra), None)
+            if fut is not None:
+                if self._loop is not None:
+                    self._loop.call_soon_threadsafe(
+                        lambda f=fut, u=update:
+                        None if f.done() else f.set_result(u))
+                return
+        utype = update.get("@type")
+        if utype == "updateAuthorizationState":
+            self._handle_auth(update["authorization_state"]["@type"])
+        elif utype == "updateFile":
+            f = update["file"]
+            fid = f["id"]
+            cb = self._file_progress.get(fid)
+            if cb is not None:
+                cb(f["local"].get("downloaded_size", 0), f.get("size", 0))
+            if f["local"].get("is_downloading_completed"):
+                fut = self._file_done.pop(fid, None)
+                if fut is not None and self._loop is not None:
+                    self._loop.call_soon_threadsafe(
+                        lambda fu=fut, u=f:
+                        None if fu.done() else fu.set_result(u))
+
+    def _handle_auth(self, state):
+        if state == "authorizationStateWaitTdlibParameters":
+            self._send_raw({
+                "@type": "setTdlibParameters",
+                "database_directory": str(self.db_dir),
+                "files_directory": str(self.db_dir / "files"),
+                "use_message_database": True,
+                "use_secret_chats": False,
+                "api_id": int(API_ID),
+                "api_hash": str(API_HASH),
+                "system_language_code": "zh",
+                "device_model": "tg-media-bot",
+                "application_version": "1.0",
+            })
+        elif state == "authorizationStateWaitEncryptionKey":
+            self._send_raw({"@type": "setDatabaseEncryptionKey",
+                            "new_encryption_key": ""})
+        elif state == "authorizationStateWaitPhoneNumber":
+            if self.kind == "bot":
+                self._send_raw({"@type": "checkAuthenticationBotToken",
+                                "token": str(BOT_TOKEN)})
+            else:
+                self._finish_start(
+                    False,
+                    "个人号 TDLib 未登录：请先在服务器上运行 td_login.py 登录一次")
+        elif state == "authorizationStateReady":
+            self._finish_start(True, None)
+        elif state in ("authorizationStateClosed",
+                       "authorizationStateClosing"):
+            self._finish_start(False, "TDLib 连接已关闭")
+
+    def _finish_start(self, ok, error):
+        self._available = ok
+        if self._loop is not None and self._ready is not None:
+            self._loop.call_soon_threadsafe(self._ready.set)
+        if ok:
+            logging.info("TDLib(%s) 已就绪", self.kind)
+        elif error:
+            logging.warning("TDLib(%s) 不可用：%s", self.kind, error)
+
+    # ---------- asyncio 侧 ----------
+    async def ensure_started(self):
+        global _td_log_configured
+        if _tdjson is None:
+            return False
+        if self._thread is not None:
+            return self._available
+        if not _td_log_configured:
+            _td_log_configured = True
+            try:
+                _tdjson.td_execute(json.dumps(
+                    {"@type": "setLogVerbosityLevel",
+                     "new_verbosity_level": 1}).encode())
+            except Exception:
+                pass
+        self._loop = asyncio.get_running_loop()
+        self._ready = asyncio.Event()
+        self._thread = threading.Thread(
+            target=self._thread_main, name=f"tdlib-{self.kind}", daemon=True)
+        self._thread.start()
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=60)
+        except asyncio.TimeoutError:
+            logging.warning("TDLib(%s) 启动超时", self.kind)
+            return False
+        return self._available
+
+    async def call(self, obj, timeout=60):
+        if not self._available:
+            raise RuntimeError(f"TDLib({self.kind}) 不可用")
+        self._extra_seq += 1
+        extra = f"req-{self._extra_seq}"
+        fut = self._loop.create_future()
+        self._pending[extra] = fut
+        payload = dict(obj)
+        payload["@extra"] = extra
+        self._send_raw(payload)
+        try:
+            result = await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending.pop(extra, None)
+        if result.get("@type") == "error":
+            raise RuntimeError(
+                f"TDLib 错误 {result.get('code')}: {result.get('message')}")
+        return result
+
+    async def download_file(self, chat_id, td_message_id, progress_cb=None):
+        """取消息并用 TDLib 下载其中的媒体文件，成功返回本地文件 Path。"""
+        async with self._download_lock:
+            msg = await self.call(
+                {"@type": "getMessage", "chat_id": chat_id,
+                 "message_id": td_message_id},
+                timeout=30)
+            found = _td_extract_file(msg)
+            if not found:
+                raise RuntimeError("TDLib 消息里没有可下载的文件")
+            file_id, _size = found
+            done_fut = self._loop.create_future()
+            self._file_done[file_id] = done_fut
+            if progress_cb is not None:
+                self._file_progress[file_id] = progress_cb
+            try:
+                await self.call(
+                    {"@type": "downloadFile", "file_id": file_id,
+                     "priority": 32, "offset": 0, "limit": 0,
+                     "synchronous": False},
+                    timeout=30)
+                file_obj = await done_fut
+            finally:
+                self._file_done.pop(file_id, None)
+                self._file_progress.pop(file_id, None)
+            local_path = file_obj["local"]["path"]
+            if not local_path or not Path(local_path).is_file():
+                raise RuntimeError("TDLib 下载完成但本地文件不存在")
+            return Path(local_path)
+
+
+_td_engines = {}
+
+
+def _td_engine_for(source_client):
+    kind = "user" if (user_client is not None
+                      and source_client is user_client) else "bot"
+    engine = _td_engines.get(kind)
+    if engine is None:
+        engine = TdLibEngine(kind)
+        _td_engines[kind] = engine
+    return engine
+
+
+async def download_via_tdlib(message, source_client, output_path,
+                             status_message=None, index=1, total_files=1):
+    """用 TDLib 下载 message 的媒体到 output_path。
+
+    成功返回 output_path；TDLib 不可用或失败返回 None，
+    调用方随即回退原 Telethon 下载路径。
+    """
+    global _td_import_warned
+    if _tdjson is None:
+        if not _td_import_warned:
+            _td_import_warned = True
+            logging.warning("未安装 tdjson，TDLib 下载不可用，走 Telethon 下载")
+        return None
+    engine = _td_engine_for(source_client)
+    if engine.kind == "user" and user_client is None:
+        return None
+    try:
+        if not await engine.ensure_started():
+            return None
+        chat_id = int(message.chat_id)
+        td_message_id = int(message.id) << 20
+    except Exception:
+        return None
+
+    total_size = getattr(getattr(message, "file", None), "size", None) or 0
+    state = {"downloaded": 0, "total": total_size}
+
+    def _progress(downloaded, total):
+        state["downloaded"] = downloaded
+        if total:
+            state["total"] = total
+
+    identity = "👤个人号" if source_client is user_client else "🤖Bot"
+    started = time.monotonic()
+    stop_watcher = asyncio.Event()
+
+    async def _watch():
+        while not stop_watcher.is_set():
+            await asyncio.sleep(1.0)
+            if not status_message:
+                continue
+            downloaded = state["downloaded"]
+            total = state["total"]
+            if not total:
+                continue
+            elapsed = max(time.monotonic() - started, 0.001)
+            speed = downloaded / elapsed
+            percent = max(0.0, min(100.0, downloaded * 100 / total))
+            remaining = max(total - downloaded, 0)
+            eta = remaining / speed if speed > 0 else 0
+            eta_text = (
+                f"{int(eta // 60)}分{int(eta % 60)}秒"
+                if eta >= 60 else f"{int(eta)}秒"
+            )
+            try:
+                await edit_status(
+                    status_message,
+                    f"📥 下载 {index}/{total_files} | {identity}\n\n"
+                    f"🎬 {output_path.name}\n"
+                    f"{progress_bar(percent)} {percent:5.1f}%\n"
+                    f"{format_bytes(downloaded)} / {format_bytes(total)}\n"
+                    f"速度：{format_bytes(speed)}/s\n"
+                    f"预计剩余：{eta_text}"
+                )
+            except Exception:
+                pass
+
+    watcher = asyncio.ensure_future(_watch())
+    try:
+        local_path = await engine.download_file(
+            chat_id, td_message_id, _progress)
+    except Exception as e:
+        logging.warning(
+            "TDLib 下载失败（chat=%s msg=%s），回退 Telethon 下载：%s",
+            chat_id, getattr(message, "id", "?"), e)
+        return None
+    finally:
+        stop_watcher.set()
+        watcher.cancel()
+
+    shutil.move(str(local_path), str(output_path))
+    elapsed = max(time.monotonic() - started, 0.001)
+    logging.info(
+        "TDLib download complete: file=%s size=%s speed=%s/s via=%s",
+        output_path.name,
+        format_bytes(output_path.stat().st_size),
+        format_bytes(output_path.stat().st_size / elapsed),
+        engine.kind,
+    )
+    return output_path
+
+
 async def download_message_parallel(
     message,
     task_dir,
@@ -1956,6 +2296,18 @@ async def download_message_parallel(
         await asyncio.sleep(0.5)
         return await ensure_video_extension_ffprobe(message, output_path)
     # ========================================================
+
+    # 优先用 TDLib（官方库）下载；不可用/失败时回退下面的 Telethon 路径。
+    td_path = await download_via_tdlib(
+        message, source_client, output_path,
+        status_message=status_message, index=index,
+        total_files=total_files,
+    )
+    if td_path is not None:
+        return await ensure_video_extension_ffprobe(
+            message,
+            ensure_video_extension(message, td_path)
+        )
 
     if not total_size or total_size < DOWNLOAD_PARALLEL_THRESHOLD_MB * 1024 * 1024:
         started = time.monotonic()
