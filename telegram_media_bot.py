@@ -3291,6 +3291,68 @@ async def download_stream_url(url, dest_dir):
     raise RuntimeError("yt-dlp 下载失败：" + last_error[-300:])
 
 
+# 网页提取防广告：候选有多个时取最大的；只抓到小短视频时判定广告。
+WEB_AD_MIN_DURATION = 30
+WEB_AD_MIN_SIZE = 5 * 1024 * 1024
+
+
+def _entry_download_size(entry):
+    size = entry.get("filesize") or 0
+    for fmt in entry.get("formats") or []:
+        size = max(size, fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+    return size
+
+
+def _pick_largest_entry_url(info, original_url):
+    """yt-dlp 提取结果有多个条目时，挑体积最大（次选时长最长）的条目 URL。
+
+    广告条目通常又小又短、正片最大。单条目、或条目都没有大小信息时
+    返回 None，调用方按原链接走老流程。
+    """
+    if not info or info.get("_type") != "playlist":
+        return None
+    best_url = None
+    best_score = (0, 0)
+    for entry in info.get("entries") or []:
+        if not entry:
+            continue
+        score = (_entry_download_size(entry), entry.get("duration") or 0)
+        if score > best_score:
+            entry_url = entry.get("url") or entry.get("webpage_url")
+            if entry_url and entry_url != original_url:
+                best_score = score
+                best_url = entry_url
+    return best_url
+
+
+async def fetch_webpage_largest_url(url):
+    """网页预检：提取器给出多个条目时返回最大条目的 URL，否则 None。"""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "yt_dlp",
+            "-J", "--no-warnings",
+            url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        info = json.loads(stdout.decode("utf-8", "ignore"))
+    except Exception:
+        return None
+    return _pick_largest_entry_url(info, url)
+
+
 async def fetch_webpage_title(url):
     """取视频网页的原标题，用作上传时的文字说明；取不到返回 None，不影响下载。"""
     proc = None
@@ -3328,7 +3390,30 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
         if _media_url_suffix(url) in MEDIA_IMAGE_SUFFIXES:
             media_file = await download_image_url(url, job_dir)
         else:
-            media_file = await download_stream_url(url, job_dir)
+            download_url = url
+            if _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES:
+                # 网页链接：提取器给出多个条目时先挑最大的（广告又小又短）
+                largest_url = await fetch_webpage_largest_url(url)
+                if largest_url:
+                    download_url = largest_url
+            media_file = await download_stream_url(download_url, job_dir)
+            if (
+                _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES
+                and is_video(media_file)
+            ):
+                # 网页只抓到小短视频时多半是广告：不上传，按失败处理
+                duration, _w, _h = await _get_video_metadata(media_file)
+                size = file_size(media_file)
+                if (
+                    0 < duration < WEB_AD_MIN_DURATION
+                    or size < WEB_AD_MIN_SIZE
+                ):
+                    raise RuntimeError(
+                        "只抓到疑似广告的小视频"
+                        f"（时长 {duration:.0f} 秒、大小 "
+                        f"{size / 1024 / 1024:.1f} MB），已跳过不上传；"
+                        "请改发正片直链"
+                    )
 
         output_files = [media_file]
         stage = "切片"
