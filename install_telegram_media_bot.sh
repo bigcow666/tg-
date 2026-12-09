@@ -186,7 +186,7 @@ done
 
 # 所有者 Telegram ID 验证（防止滥用）
 while true; do
-    read -p "所有者 Telegram ID (防止VPS流量被滥用，必须是数字): " OWNER_ID < /dev/tty
+    read -p "所有者 Telegram ID (必须是数字，会自动加入授权名单): " OWNER_ID < /dev/tty
     if [[ -z "$OWNER_ID" ]]; then
         echo "❌ 所有者 ID 不能为空，请重新输入"
         continue
@@ -200,7 +200,7 @@ done
 
 # ALLOWED_USERS 验证
 while true; do
-    read -p "授权账号 User ID (多个用逗号分隔，如: 123456789,987654321): " ALLOWED_USERS_INPUT < /dev/tty
+    read -p "其他授权账号 User ID (没有其他人就再填一遍自己的，多个用逗号分隔): " ALLOWED_USERS_INPUT < /dev/tty
     if [[ -z "$ALLOWED_USERS_INPUT" ]]; then
         echo "❌ 授权账号不能为空，请至少输入一个，请重新输入"
         continue
@@ -210,16 +210,7 @@ while true; do
         echo "❌ 授权账号格式错误，只能包含数字和逗号，请重新输入"
         continue
     fi
-    # 验证是否包含所有者ID
-    if [[ "$ALLOWED_USERS_INPUT" == *"$OWNER_ID"* ]]; then
-        break
-    else
-        echo "⚠️  警告：授权账号中不包含所有者ID ($OWNER_ID)"
-        read -p "是否继续？(y/n): " CONFIRM < /dev/tty
-        if [ "$CONFIRM" = "y" ] || [ "$CONFIRM" = "Y" ]; then
-            break
-        fi
-    fi
+    break
 done
 
 # 目标频道 ID 验证
@@ -274,6 +265,9 @@ import json
 
 users_str = "$ALLOWED_USERS_INPUT"
 users = [int(u.strip()) for u in users_str.split(',') if u.strip()]
+# 所有者自动加入授权名单并去重（授权里重复填了也不会出现两遍）
+users = list(dict.fromkeys([$OWNER_ID] + users))
+print('授权名单（含所有者）:', users)
 
 config = {
     'API_ID': $API_ID,
@@ -343,7 +337,7 @@ echo "  所有者ID: $OWNER_ID"
 echo "  API_ID: $API_ID"
 echo "  API_HASH: ${API_HASH:0:16}..."
 echo "  BOT_TOKEN: ${BOT_TOKEN:0:20}..."
-echo "  授权账号: $ALLOWED_USERS_INPUT"
+echo "  授权账号: 见配置文件（已自动合并所有者并去重）"
 echo "  目标频道ID: $TARGET_CHAT_ID"
 echo "  缓存限制: ${MAX_CACHE_GB} GB"
 fi

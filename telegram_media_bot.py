@@ -4698,7 +4698,7 @@ async def register_bot_commands():
 
     try:
         await bot_td.call({
-            "@type": "setBotCommands",
+            "@type": "setCommands",
             "scope": {"@type": "botCommandScopeDefault"},
             "language_code": "",
             "commands": [
