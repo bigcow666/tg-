@@ -980,9 +980,8 @@ async def get_comment_message(channel_peer, post_id, comment_id):
     if not user_available():
         raise RuntimeError("评论链接需要先完成个人号登录（td_login.py）。")
 
-    channel_chat_id = await resolve_chat_id(user_td, channel_peer)
-    thread = await user_td.get_message_thread(channel_chat_id, post_id)
-    discussion_chat_id = int(thread.get("chat_id") or 0)
+    discussion_chat_id, _anchor_id = await resolve_discussion_peer(
+        channel_peer, post_id)
     if not discussion_chat_id:
         return None, None
     message = await get_linked_message(
@@ -998,17 +997,58 @@ async def resolve_discussion_peer(channel_peer, post_id, td=None):
     评论都挂在它下面。找不到讨论群时返回 (None, None)；
     个人号无权访问时抛 TdError，由调用方报告原因。
 
-    TDLib 的 getMessageThread 直接给出讨论群与线程根，不再需要 v1 里
-    靠 GetDiscussionMessage + 媒体组展开猜 anchor 的逻辑。
+    评论线程挂在媒体组的第一条上：链接指向组内任意一条时，先把
+    帖子载入个人号会话，再逐个尝试同组成员，直到拿到线程为止
+    （2026-12-10 真机：组内成员直接取线程回 "Message has no thread"）。
     """
     td = td or user_td
     channel_chat_id = await resolve_chat_id(td, channel_peer)
-    thread = await td.get_message_thread(channel_chat_id, post_id)
-    discussion_chat_id = thread.get("chat_id")
-    thread_root_td = thread.get("message_thread_id")
-    if not discussion_chat_id or not thread_root_td:
-        return None, None
-    return int(discussion_chat_id), from_td_message_id(thread_root_td)
+
+    message = None
+    try:
+        message = await td.get_message(channel_chat_id, post_id)
+    except Exception:
+        message = None
+
+    candidate_ids = [post_id]
+    if message is not None and msg_grouped_id(message):
+        try:
+            siblings = await get_album_messages(
+                channel_peer, message, source_client=td)
+            for m in siblings:
+                mid = msg_id(m)
+                if mid not in candidate_ids:
+                    candidate_ids.append(mid)
+        except Exception:
+            logging.exception("Probe album for comment thread failed")
+    candidate_ids.sort()
+
+    last_error = None
+    for candidate_id in candidate_ids:
+        try:
+            thread = await td.get_message_thread(
+                channel_chat_id, candidate_id)
+        except TdError as e:
+            last_error = e
+            continue
+        discussion_chat_id = thread.get("chat_id")
+        thread_root_td = thread.get("message_thread_id")
+        if discussion_chat_id and thread_root_td:
+            return int(discussion_chat_id), from_td_message_id(thread_root_td)
+    if last_error is not None:
+        raise last_error
+    return None, None
+
+
+def _comment_thread_error_text(e):
+    """评论线程读取失败的用户文案：区分“没有线程”与“访问不了”，
+    不再一律猜成个人号未加入讨论群。"""
+    if "has no thread" in str(e):
+        return ("💬 评论区未处理：这条帖子没有可读的评论线程"
+                "（可能还没有评论，或评论未开启）。")
+    return ("💬 评论区读取失败：个人号无法访问该频道的讨论群"
+            "（可能个人号未加入讨论群）。\n"
+            f"原因：{type(e).__name__}: {e}")
 
 
 def post_link_label(peer, post_id):
@@ -1109,11 +1149,7 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
             post_id,
         )
     except Exception as e:
-        await report(
-            "💬 评论区读取失败：个人号无法访问该频道的讨论群"
-            "（可能个人号未加入讨论群）。\n"
-            f"原因：{type(e).__name__}: {e}"
-        )
+        await report(_comment_thread_error_text(e))
         return 0, 0
 
     if discussion_peer is None or anchor_id is None:
@@ -1278,11 +1314,7 @@ async def precheck_comments(channel_peer, post_id, status_message=None, source_c
         )
     except Exception as e:
         await report(
-            "💬 评论区读取失败：个人号无法访问该频道的讨论群"
-            "（可能个人号未加入讨论群）。\n"
-            f"原因：{type(e).__name__}: {e}\n"
-            "帖子本身照常转存。"
-        )
+            _comment_thread_error_text(e) + "\n帖子本身照常转存。")
         return "blocked"
 
     if discussion_peer is None or anchor_id is None:
