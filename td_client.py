@@ -696,39 +696,78 @@ class TdClient:
 
 def make_file_content(kind, path, caption="", **meta):
     """按 kind 构造 inputMessage* 内容。meta 可含 duration/width/height/
-    title/performer 等（由上层用 ffprobe/hachoir 提取后传入）。"""
+    title/performer/thumbnail_path 等（由上层提取后传入）。
+
+    注意：现行 TDLib 的 inputMessage* 文件字段是包装对象
+    （inputVideo/inputDocument/...），文件、缩略图、时长等都在包装内；
+    直接塞裸 InputFile 会被 TDLib 拒为 "InputFile is not specified"
+    （2026-12-09 对照官方 td_api.tl 与真机日志定性）。
+    """
     cap = formatted_text(caption)
     f = input_file_local(path)
+    thumb = None
+    if meta.get("thumbnail_path"):
+        thumb = {"@type": "inputThumbnail",
+                 "thumbnail": input_file_local(meta["thumbnail_path"]),
+                 "width": 320, "height": 320}
     if kind == "photo":
-        return {"@type": "inputMessagePhoto", "photo": f, "caption": cap,
-                "width": meta.get("width", 0), "height": meta.get("height", 0)}
+        photo = {"@type": "inputPhoto", "photo": f,
+                 "width": meta.get("width", 0),
+                 "height": meta.get("height", 0)}
+        if thumb:
+            photo["thumbnail"] = thumb
+        return {"@type": "inputMessagePhoto", "photo": photo, "caption": cap}
     if kind == "video":
-        return {"@type": "inputMessageVideo", "video": f, "caption": cap,
-                "duration": meta.get("duration", 0),
-                "width": meta.get("width", 0), "height": meta.get("height", 0),
-                "supports_streaming": True}
+        video = {"@type": "inputVideo", "video": f,
+                 "duration": meta.get("duration", 0),
+                 "width": meta.get("width", 0),
+                 "height": meta.get("height", 0),
+                 "supports_streaming": True}
+        if thumb:
+            video["thumbnail"] = thumb
+        return {"@type": "inputMessageVideo", "video": video, "caption": cap}
     if kind == "audio":
-        return {"@type": "inputMessageAudio", "audio": f, "caption": cap,
-                "duration": meta.get("duration", 0),
-                "title": meta.get("title", ""),
-                "performer": meta.get("performer", "")}
+        audio = {"@type": "inputAudio", "audio": f,
+                 "duration": meta.get("duration", 0),
+                 "title": meta.get("title", ""),
+                 "performer": meta.get("performer", "")}
+        if thumb:
+            audio["album_cover_thumbnail"] = thumb
+        return {"@type": "inputMessageAudio", "audio": audio, "caption": cap}
     if kind == "animation":
-        return {"@type": "inputMessageAnimation", "animation": f,
-                "caption": cap, "duration": meta.get("duration", 0),
-                "width": meta.get("width", 0), "height": meta.get("height", 0)}
-    if kind == "voice":
-        return {"@type": "inputMessageVoiceNote", "voice_note": f,
-                "caption": cap, "duration": meta.get("duration", 0)}
-    if kind == "video_note":
-        return {"@type": "inputMessageVideoNote", "video_note": f,
+        anim = {"@type": "inputAnimation", "animation": f,
                 "duration": meta.get("duration", 0),
-                "length": meta.get("length", 0)}
+                "width": meta.get("width", 0),
+                "height": meta.get("height", 0)}
+        if thumb:
+            anim["thumbnail"] = thumb
+        return {"@type": "inputMessageAnimation", "animation": anim,
+                "caption": cap}
+    if kind == "voice":
+        return {"@type": "inputMessageVoiceNote",
+                "voice_note": {"@type": "inputVoiceNote", "voice_note": f,
+                               "duration": meta.get("duration", 0)},
+                "caption": cap}
+    if kind == "video_note":
+        vn = {"@type": "inputVideoNote", "video_note": f,
+              "duration": meta.get("duration", 0),
+              "length": meta.get("length", 0)}
+        if thumb:
+            vn["thumbnail"] = thumb
+        return {"@type": "inputMessageVideoNote", "video_note": vn}
     if kind == "sticker":
-        return {"@type": "inputMessageSticker", "sticker": f,
-                "width": meta.get("width", 0), "height": meta.get("height", 0),
+        sticker = {"@type": "inputSticker", "sticker": f,
+                   "width": meta.get("width", 0),
+                   "height": meta.get("height", 0)}
+        if thumb:
+            sticker["thumbnail"] = thumb
+        return {"@type": "inputMessageSticker", "sticker": sticker,
                 "emoji": meta.get("emoji", "")}
-    return {"@type": "inputMessageDocument", "document": f, "caption": cap,
-            "disable_content_type_detection": False}
+    doc = {"@type": "inputDocument", "document": f,
+           "disable_content_type_detection": False}
+    if thumb:
+        doc["thumbnail"] = thumb
+    return {"@type": "inputMessageDocument", "document": doc, "caption": cap}
 
 
 def extract_file(message):

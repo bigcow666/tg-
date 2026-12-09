@@ -2056,18 +2056,13 @@ async def _build_upload_content(file_path, caption):
 
     if suffix in (".mp4", ".m4v", ".mov", ".webm"):
         duration, width, height = await _get_video_metadata(path)
+        thumb_path = await _generate_video_thumbnail(path)
         content = make_file_content(
             "video", path, caption,
             duration=int(duration), width=width, height=height,
+            thumbnail_path=str(thumb_path) if thumb_path else None,
         )
-        thumb_path = await _generate_video_thumbnail(path)
         if thumb_path:
-            content["thumbnail"] = {
-                "@type": "inputThumbnail",
-                "thumbnail": {"@type": "inputFileLocal", "path": str(thumb_path)},
-                "width": 320,
-                "height": 320,
-            }
             content["_thumb_path"] = str(thumb_path)
         return content
 
