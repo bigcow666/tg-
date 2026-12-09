@@ -2060,6 +2060,26 @@ async def download_message(
     )
 
 
+async def _is_playable_video(path):
+    """ffprobe 能否解析该视频（缺 moov 等源文件损坏时返回 False）。
+
+    探测工具本身出问题（缺 ffprobe 等）时返回 True 不拦截，避免误杀；
+    环境自检会另外报告工具缺失。
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "json", str(path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        return proc.returncode == 0
+    except Exception:
+        return True
+
+
 async def _get_video_metadata(file_path):
     """读取视频时长、宽、高；失败时返回安全的默认值。"""
     try:
@@ -3436,6 +3456,12 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
                         f"{size / 1024 / 1024:.1f} MB），已跳过不上传；"
                         "请改发正片直链"
                     )
+
+        if is_video(media_file) and not await _is_playable_video(media_file):
+            # 源文件本身损坏（如缺 moov）：上传了也播不了，直接判失败
+            raise RuntimeError(
+                "源文件损坏，播放不了（ffprobe 无法解析），已跳过不上传"
+            )
 
         output_files = [media_file]
         stage = "切片"
