@@ -2105,16 +2105,67 @@ async def upload_media_group(
                     thumb_paths.append(thumb)
                 contents.append(content)
 
+            # 上传进度可视化：与下载同一套展示（文件名/进度条/速度/
+            # 预计剩余），刷新节奏照旧（1 秒采样、状态编辑节流不变）。
+            up_state = {"uploaded": 0, "total": 0, "index": 0}
+
+            def _on_progress(uploaded, total_bytes, active):
+                up_state["uploaded"] = uploaded
+                up_state["total"] = total_bytes
+                up_state["index"] = active
+
+            async def _upload_watch():
+                started = time.monotonic()
+                while True:
+                    await asyncio.sleep(1.0)
+                    if not status_message:
+                        continue
+                    uploaded = up_state["uploaded"]
+                    total_bytes = up_state["total"]
+                    if not total_bytes:
+                        continue
+                    elapsed = max(time.monotonic() - started, 0.001)
+                    speed = uploaded / elapsed
+                    percent = max(0.0, min(100.0, uploaded * 100 / total_bytes))
+                    remaining = max(total_bytes - uploaded, 0)
+                    eta = remaining / speed if speed > 0 else 0
+                    eta_text = (
+                        f"{int(eta // 60)}分{int(eta % 60)}秒"
+                        if eta >= 60 else f"{int(eta)}秒"
+                    )
+                    idx = min(up_state["index"], len(chunk_files) - 1)
+                    name = Path(chunk_files[idx]).name
+                    icon = "🎬" if is_video(chunk_files[idx]) else "📤"
+                    try:
+                        await edit_status(
+                            status_message,
+                            f"📤 上传 {chunk_start + idx + 1}/{total} | 🤖Bot\n\n"
+                            f"{icon} {name}\n"
+                            f"{progress_bar(percent)} {percent:5.1f}%\n"
+                            f"{format_bytes(uploaded)} / {format_bytes(total_bytes)}\n"
+                            f"速度：{format_bytes(speed)}/s\n"
+                            f"预计剩余：{eta_text}")
+                    except Exception:
+                        pass
+
             async def _send_chunk():
                 if len(contents) == 1:
-                    return [await bot_td.send_content(target_chat_id, contents[0])]
+                    return [await bot_td.send_content(
+                        target_chat_id, contents[0],
+                        progress_cb=_on_progress)]
                 res = await bot_td.send_album(target_chat_id, contents)
                 sent_messages = res.get("messages") or []
-                waited = []
-                for m in sent_messages:
-                    waited.append(await bot_td.wait_message_sent(m))
-                return waited
+                stop = bot_td.track_uploads(sent_messages, _on_progress)
+                try:
+                    waited = []
+                    for m in sent_messages:
+                        waited.append(await bot_td.wait_message_sent(m))
+                    return waited
+                finally:
+                    stop()
 
+            watcher = (asyncio.ensure_future(_upload_watch())
+                       if status_message else None)
             try:
                 await td_flood_retry(_send_chunk, attempts=3, what="上传")
             except Exception as album_error:
@@ -2127,7 +2178,8 @@ async def upload_media_group(
                     try:
                         await td_flood_retry(
                             lambda c=content: bot_td.send_content(
-                                target_chat_id, c),
+                                target_chat_id, c,
+                                progress_cb=_on_progress),
                             attempts=3,
                             what="上传",
                         )
@@ -2139,6 +2191,9 @@ async def upload_media_group(
                             chunk_files[index], single_error)
                 if single_errors:
                     raise album_error
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
         finally:
             for thumb in thumb_paths:
                 try:

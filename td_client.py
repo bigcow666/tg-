@@ -539,6 +539,10 @@ class TdClient:
     async def _send_and_wait(self, obj, timeout=7200):
         """发送并等 updateMessageSendSucceeded；返回最终 message 对象。"""
         res = await self.call(obj)
+        return await self._await_send_result(res, timeout=timeout)
+
+    async def _await_send_result(self, res, timeout=7200):
+        """等一条已发出（pending）消息的发送结果，返回最终 message。"""
         state = (res.get("sending_state") or {}).get("@type")
         if state != "messageSendingStatePending":
             return res
@@ -611,7 +615,53 @@ class TdClient:
             "revoke": revoke,
         })
 
-    async def send_content(self, chat_id, content, reply_to_message_id=None):
+    def track_uploads(self, messages, progress_cb):
+        """订阅一组待发消息所含文件的上传进度。
+
+        TDLib 通过 updateFile 回传 remote.uploaded_size；
+        progress_cb(已传字节, 总字节, 当前文件序号)。返回停止函数。
+        """
+        entries = []
+        for m in messages:
+            fobj = extract_file(m)
+            if fobj and fobj.get("id") is not None:
+                entries.append({"id": fobj["id"],
+                                "size": fobj.get("size") or 0,
+                                "uploaded": 0})
+        if not entries:
+            return lambda: None
+        total = sum(e["size"] for e in entries)
+
+        def _make_cb(entry):
+            def _cb(f):
+                remote = f.get("remote") or {}
+                up = remote.get("uploaded_size")
+                if remote.get("is_uploading_completed"):
+                    up = entry["size"] or up or 0
+                if up is not None:
+                    entry["uploaded"] = max(entry["uploaded"], int(up))
+                uploaded = sum(e["uploaded"] for e in entries)
+                active = next(
+                    (i for i, e in enumerate(entries)
+                     if e["uploaded"] < (e["size"] or 0)),
+                    len(entries) - 1)
+                try:
+                    progress_cb(uploaded, total, active)
+                except Exception:
+                    pass
+            return _cb
+
+        for e in entries:
+            self._file_cbs[e["id"]] = _make_cb(e)
+
+        def _stop():
+            for e in entries:
+                self._file_cbs.pop(e["id"], None)
+
+        return _stop
+
+    async def send_content(self, chat_id, content, reply_to_message_id=None,
+                           progress_cb=None):
         obj = {
             "@type": "sendMessage",
             "chat_id": chat_id,
@@ -623,7 +673,17 @@ class TdClient:
                 "chat_id": chat_id,
                 "message_id": to_td_message_id(reply_to_message_id),
             }
-        return await self._send_and_wait(obj)
+        res = await self.call(obj)
+        state = (res.get("sending_state") or {}).get("@type")
+        if state != "messageSendingStatePending":
+            return res
+        stop = (self.track_uploads([res], progress_cb)
+                if progress_cb else None)
+        try:
+            return await self._await_send_result(res)
+        finally:
+            if stop is not None:
+                stop()
 
     async def send_album(self, chat_id, contents, reply_to_message_id=None):
         obj = {
