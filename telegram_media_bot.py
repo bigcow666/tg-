@@ -1168,6 +1168,7 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
                     target,
                     caption=caption,
                     status_message=status_message,
+                    kinds=cached_data.get("kinds"),
                 )
                 sent += 1
             except Exception as e:
@@ -2045,16 +2046,27 @@ async def _generate_video_thumbnail(file_path):
         return None
 
 
-async def _build_upload_content(file_path, caption):
-    """按文件后缀构造 TDLib inputMessage* 内容（口径与 v1 一致：
-    图片→photo，视频后缀→video（带时长/尺寸/缩略图），其余→document）。"""
+async def _build_upload_content(file_path, caption, kind=None):
+    """构造 TDLib inputMessage* 内容。
+
+    类型优先按来源消息的原始类型（kind，与 v1 口径一致：照片按照片
+    发、视频按视频发）；没有来源信息时才按文件后缀推断。只看后缀会
+    把无后缀的照片误判成文档，进而让整组相册被 TDLib 以
+    "Document can't be mixed" 拒绝（2026-12-09 真机定性）。
+    """
     path = Path(file_path)
     suffix = path.suffix.lower()
 
-    if suffix in (".jpg", ".jpeg", ".png", ".webp"):
+    if kind is None:
+        if suffix in (".jpg", ".jpeg", ".png", ".webp"):
+            kind = "photo"
+        elif suffix in (".mp4", ".m4v", ".mov", ".webm"):
+            kind = "video"
+
+    if kind == "photo":
         return make_file_content("photo", path, caption)
 
-    if suffix in (".mp4", ".m4v", ".mov", ".webm"):
+    if kind == "video":
         duration, width, height = await _get_video_metadata(path)
         thumb_path = await _generate_video_thumbnail(path)
         content = make_file_content(
@@ -2066,6 +2078,9 @@ async def _build_upload_content(file_path, caption):
             content["_thumb_path"] = str(thumb_path)
         return content
 
+    if kind in ("audio", "animation", "voice", "video_note", "sticker"):
+        return make_file_content(kind, path, caption)
+
     return make_file_content("document", path, caption)
 
 
@@ -2074,6 +2089,7 @@ async def upload_media_group(
     target,
     caption=None,
     status_message=None,
+    kinds=None,
 ):
     """把本地文件发到目标（机器人号 TDLib 上传，官方库内部分块并行）。
 
@@ -2082,6 +2098,8 @@ async def upload_media_group(
     发送；普通 FloodWait 按 td_flood_retry 等待重试。
     """
     total = len(files)
+    if kinds is not None and len(kinds) != total:
+        kinds = None
     target_chat_id = await resolve_chat_id(bot_td, target)
 
     if status_message:
@@ -2099,7 +2117,9 @@ async def upload_media_group(
         try:
             for index, file_path in enumerate(chunk_files):
                 item_caption = caption if index == 0 else ""
-                content = await _build_upload_content(file_path, item_caption or "")
+                kind = kinds[chunk_start + index] if kinds else None
+                content = await _build_upload_content(
+                    file_path, item_caption or "", kind=kind)
                 thumb = content.pop("_thumb_path", None)
                 if thumb:
                     thumb_paths.append(thumb)
@@ -2274,11 +2294,14 @@ async def process_album(messages, target, task_dir, status_message=None, source_
     caption = _caption_with_name(caption, custom_name)
 
     output_files = []
+    output_kinds = []
     set_job_stage("切片")
 
-    for index, (_, path) in enumerate(downloaded):
+    for index, (message, path) in enumerate(downloaded):
+        kind = msg_kind(message)
         if file_size(path) <= SPLIT_SIZE_MB * 1024 * 1024:
             output_files.append(path)
+            output_kinds.append(kind)
             continue
 
         if not is_video(path):
@@ -2296,6 +2319,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         )
 
         output_files.extend(parts)
+        output_kinds.extend([kind] * len(parts))
 
     # 下载/切片全部完成后立即登记为“可复用缓存”。
     # 即使后面的上传被取消，这些完整文件也会保留，下一次任务可直接复用。
@@ -2306,6 +2330,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         "peer": str(source_peer),
         "message_ids": [int(msg_id(m)) for m in messages],
         "output_files": rel_files,
+        "kinds": output_kinds,
         "created_at": time.time(),
         "last_used": time.time(),
         "use_count": 0,
@@ -2321,6 +2346,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         target,
         caption=caption,
         status_message=status_message,
+        kinds=output_kinds,
     )
 
     return len(downloaded)
@@ -3378,6 +3404,7 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
                     custom_name,
                 ),
                 status_message=status_message,
+                kinds=cached_data.get("kinds"),
             )
             # 帖子转存完成后自动转存评论区媒体
             if comment_id is None and comments_state == "ok":
