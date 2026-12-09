@@ -1952,6 +1952,15 @@ def _td_extract_file(td_message):
     return file_obj["id"], file_obj.get("size", 0)
 
 
+def _td_user_has_login():
+    """个人号 TDLib 是否已登录过：登录后数据库目录里会出现 td.binlog 等文件，
+    只剩空的 files 子目录说明还没用 td_login.py 登录过。"""
+    try:
+        return any(p.name != "files" for p in (TDLIB_ROOT / "user").iterdir())
+    except OSError:
+        return False
+
+
 class TdLibEngine:
     """一个账号的 TDLib 下载实例：后台线程收更新，asyncio 侧发请求。"""
 
@@ -1968,6 +1977,7 @@ class TdLibEngine:
         self._file_done = {}      # file_id -> asyncio.Future（完成时置为 file 对象）
         self._file_progress = {}  # file_id -> callable(downloaded, total)
         self._available = False
+        self._warned_no_login = False
         self._download_lock = asyncio.Lock()
 
     # ---------- 后台线程 ----------
@@ -2064,7 +2074,23 @@ class TdLibEngine:
         if _tdjson is None:
             return False
         if self._thread is not None:
+            if self._available:
+                return True
+            if self._ready is not None and not self._ready.is_set():
+                try:
+                    await asyncio.wait_for(self._ready.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    return False
             return self._available
+        if self.kind == "user" and not _td_user_has_login():
+            # 个人号没登录过就不要创建 TDLib 客户端：它会占住数据库，
+            # 反而让 td_login.py 打不开。只提醒一次。
+            if not self._warned_no_login:
+                self._warned_no_login = True
+                logging.warning(
+                    "TDLib(user) 不可用：个人号 TDLib 未登录，"
+                    "请先在服务器上运行 td_login.py 登录一次")
+            return False
         if not _td_log_configured:
             _td_log_configured = True
             try:
@@ -2238,6 +2264,16 @@ async def download_via_tdlib(message, source_client, output_path,
         engine.kind,
     )
     return output_path
+
+
+async def _init_tdlib_engines():
+    """启动时后台预热 TDLib 引擎，把两个号的可用状态打到日志里。"""
+    if _tdjson is None:
+        logging.warning("未安装 tdjson，TDLib 高速下载不可用（走 Telethon 下载）")
+        return
+    await _td_engine_for(client).ensure_started()
+    if user_client is not None:
+        await _td_engine_for(user_client).ensure_started()
 
 
 async def download_message_parallel(
@@ -5852,6 +5888,9 @@ async def main():
     me = await client.get_me()
 
     await register_bot_commands()
+
+    # 后台预热 TDLib 高速下载引擎，两个号的状态都会打到日志里（不阻塞启动）
+    asyncio.create_task(_init_tdlib_engines())
 
     # 从磁盘恢复任务：上次“运行中”统一回到排队，完整 ready=True 缓存可直接复用，
     # 未完成缓存会在 run_transfer 中被清理并重新下载。
