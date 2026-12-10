@@ -299,7 +299,18 @@ def msg_has_media(message):
 
 
 def msg_grouped_id(message):
-    return (message.get("media_album_id") or 0) or None
+    """消息的媒体组 ID；没有组（单条发布）时返回 None。
+
+    注意：TDLib 的 JSON 接口把 int64 字段返回成字符串，无组消息的
+    media_album_id 是字符串 "0"——必须先转 int 再判 0，否则 "0" 是
+    真值、会被当成组 ID，把周围无组媒体全扫成一组（2026-12-10
+    真机定性：一链接误扫 33~61 条）。
+    """
+    try:
+        gid = int(message.get("media_album_id") or 0)
+    except (TypeError, ValueError):
+        return None
+    return gid or None
 
 
 def msg_caption(message):
@@ -953,10 +964,15 @@ async def resolve_chat_id(td, peer):
             await td.ensure_chat(peer)
             _peer_cache[key] = peer
         return peer
-    key = (id(td), str(peer))
+    text = str(peer).strip()
+    if text.lstrip("-").isdigit():
+        # 数字字符串是 chat_id 不是用户名：TDLib 的消息对象里 chat_id
+        # 就是字符串形状，误走用户名解析会直接失败（隐患，2026-12-10 审计）
+        return await resolve_chat_id(td, int(text))
+    key = (id(td), text)
     if key in _peer_cache:
         return _peer_cache[key]
-    chat = await td.ensure_chat(0, username=str(peer).lstrip("@"))
+    chat = await td.ensure_chat(0, username=text.lstrip("@"))
     chat_id = int(chat.get("id"))
     _peer_cache[key] = chat_id
     return chat_id
