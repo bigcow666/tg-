@@ -1235,10 +1235,10 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
     failures = []
     for members in albums:
         first_id = min(msg_id(m) for m in members)
-        caption = next(
+        caption = clean_caption(next(
             (msg_caption(m) for m in members if msg_caption(m)),
             None,
-        )
+        ))
 
         cached = find_cached_task(discussion_peer, first_id)
         if cached:
