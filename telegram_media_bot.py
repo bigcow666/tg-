@@ -2384,6 +2384,30 @@ def _caption_with_name(caption, custom_name):
     return custom_name[:1024]
 
 
+# @ 前面不能是字母/数字/下划线，避免误伤邮箱（abc@gmail.com）这类写法。
+_MENTION_RE = re.compile(r"(?<![0-9A-Za-z_])@[A-Za-z0-9_]{3,}")
+
+
+def clean_caption(text):
+    """清洗转存说明：只删 @ 提及，网址和文字描述都留着。
+
+    2026-12-09 用户要求删说明里 @ 之类的链接；2026-12-10 明确
+    “只删 @、文字描述留着”——网址不删。只有真删掉过 @、且删完
+    只剩标点/符号的行才整行去掉（纯符号/表情行不含 @，不动）；
+    多余空行合并。-n 自定义名在清洗后才附加，不受影响。
+    """
+    if not text:
+        return text
+    out_lines = []
+    for line in text.split("\n"):
+        cleaned, n = _MENTION_RE.subn("", line)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+        if n and not re.search(r"[0-9A-Za-z\u4e00-\u9fff]", cleaned):
+            continue  # 这一行原本只有 @ 提及，删完只剩残渣，整行去掉
+        out_lines.append(cleaned)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
+
+
 async def process_album(messages, target, task_dir, status_message=None, source_peer=None, custom_name=None, source_client=None, reply_to=None):
     task_dir = Path(task_dir)
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -2431,7 +2455,7 @@ async def process_album(messages, target, task_dir, status_message=None, source_
             caption = text
             break
 
-    caption = _caption_with_name(caption, custom_name)
+    caption = _caption_with_name(clean_caption(caption), custom_name)
 
     output_files = []
     output_kinds = []
@@ -3689,7 +3713,9 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
                 cached_files,
                 target,
                 caption=_caption_with_name(
-                    next((msg_caption(m) for m in messages if msg_caption(m)), None),
+                    clean_caption(
+                        next((msg_caption(m) for m in messages
+                              if msg_caption(m)), None)),
                     custom_name,
                 ),
                 status_message=status_message,
