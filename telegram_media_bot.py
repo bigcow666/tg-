@@ -3032,17 +3032,49 @@ async def download_image_url(url, dest_dir):
     return dest
 
 
-async def download_stream_url(url, dest_dir):
+_YTDLP_PROGRESS_RE = re.compile(
+    r"\[download\]\s+(?:([\d.]+)% of ~?\s*([\d.]+\s*[KMGT]?i?B)"
+    r"|([\d.]+\s*[KMGT]?i?B))"
+    r"(?: at\s+([\d.]+\s*[KMGT]?i?B/s))?"
+    r"(?: ETA (\d+:\d+(?::\d+)?))?"
+)
+
+
+def _ytdlp_progress_text(line):
+    """把 yt-dlp 的一行下载进度转成状态文本，解析不了返回 None。"""
+    match = _YTDLP_PROGRESS_RE.search(line)
+    if not match:
+        return None
+    percent, total, downloaded, speed, eta = match.groups()
+    speed = speed.replace("iB", "B") if speed else None
+    if percent is not None:
+        text = f"{progress_bar(float(percent))} {float(percent):.1f}%"
+        if total:
+            text += f"（共 {total.replace('iB', 'B')}）"
+    elif downloaded:
+        text = f"已下 {downloaded.replace('iB', 'B')}"
+    else:
+        return None
+    if speed:
+        text += f"\n速度 {speed}"
+    if eta:
+        text += f" · 剩余 {eta}"
+    return text
+
+
+async def download_stream_url(url, dest_dir, status_message=None):
     """流媒体/视频直链下载，返回文件路径。
 
     m3u8/mpd/单文件直链统一走 yt-dlp。分片流（m3u8/mpd）先开
     3 路并发下载，失败自动降 1 路重试一次（照 FetchV 的自适应
     打法：被源站限速时降速保成功）；单文件直链不受并发参数影响。
+    下载进度解析 yt-dlp 输出刷新状态消息。
     """
     dest_dir = Path(dest_dir)
     base_cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist",
+        "--newline",
         "--merge-output-format", "mp4",
         "--remux-video", "mp4",
         "--retries", "10",
@@ -3060,7 +3092,32 @@ async def download_stream_url(url, dest_dir):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, stderr = await proc.communicate()
+            stderr_task = asyncio.create_task(proc.stderr.read())
+            last_update = 0.0
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                if not status_message:
+                    continue
+                now = time.monotonic()
+                if now - last_update < 1.0:
+                    continue
+                progress = _ytdlp_progress_text(
+                    raw.decode("utf-8", errors="replace")
+                )
+                if not progress:
+                    continue
+                last_update = now
+                label = "⬇️ 正在下载" if fragments == 3 else "⬇️ 正在下载（降速重试）"
+                try:
+                    await edit_status(
+                        status_message, f"{label}：\n{url}\n{progress}"
+                    )
+                except Exception:
+                    pass
+            await proc.wait()
+            stderr = await stderr_task
             if proc.returncode == 0:
                 files = [
                     p for p in dest_dir.glob("media.*")
@@ -3180,7 +3237,9 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
                 largest_url = await fetch_webpage_largest_url(url)
                 if largest_url:
                     download_url = largest_url
-            media_file = await download_stream_url(download_url, job_dir)
+            media_file = await download_stream_url(
+                download_url, job_dir, status_message=status_message
+            )
             if (
                 _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES
                 and is_video(media_file)
