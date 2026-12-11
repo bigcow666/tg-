@@ -417,20 +417,24 @@ def uninstall_bot(path):
 
 
 def ensure_shortcut():
-    """菜单打开时自装 tg 快捷命令：缺了就补上，不用先选安装。"""
+    """菜单打开时同步 tg 快捷命令：缺了补上，旧了刷新到当前版本，
+    保证输入 tg 打开的和刚拉取的 tg.py 是同一版。"""
     shortcut = Path(os.environ.get("TG_SHORTCUT_PATH", "/usr/local/bin/tg"))
-    if shortcut.exists():
-        return
     try:
         source = Path(__file__).resolve()
         if source.is_file() and source != shortcut:
-            shutil.copy2(source, shortcut)
+            data = source.read_bytes()
+        elif source == shortcut:
+            return
         else:
+            import time
             import urllib.request
             url = ("https://raw.githubusercontent.com/bigcow666/tg-"
-                   "/main/tg.py")
+                   f"/main/tg.py?x={int(time.time())}")
             data = urllib.request.urlopen(url, timeout=15).read()
-            shortcut.write_bytes(data)
+        if shortcut.exists() and shortcut.read_bytes() == data:
+            return
+        shortcut.write_bytes(data)
         shortcut.chmod(0o755)
     except Exception:
         pass
