@@ -331,7 +331,7 @@ def msg_file_info(message):
     elif t == "messageAnimation":
         name = (content.get("animation") or {}).get("file_name")
     f = extract_file(message)
-    size = (f or {}).get("size") or 0
+    size = int((f or {}).get("size") or 0)
     return name, size
 
 
@@ -2511,6 +2511,9 @@ async def process_album(messages, target, task_dir, status_message=None, source_
     _write_manifest(task_dir, manifest_data)
 
     set_job_stage("上传")
+    manifest_data["sending_job_id"] = CURRENT_JOB_ID.get()
+    manifest_data["sending_target"] = str(target)
+    _write_manifest(task_dir, manifest_data)
 
     # Telegram album 每批最多 10 个媒体。
     # 大视频被切成多个 part 后，可能自然变成多个 album。
@@ -2523,12 +2526,13 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         reply_to=reply_to,
     )
 
+    manifest_data["sent_job_id"] = CURRENT_JOB_ID.get()
     if first_sent_id:
         # 记住主贴在目标里的消息 ID：命中缓存重跑时，
         # 评论仍能按这个锚点分层发进目标讨论群。
         manifest_data["sent_post"] = {
             "target": str(target), "id": first_sent_id}
-        _write_manifest(task_dir, manifest_data)
+    _write_manifest(task_dir, manifest_data)
 
     return len(downloaded), first_sent_id
 
@@ -3797,24 +3801,41 @@ async def run_transfer(event, link, status_message=None, cache_dir=None, custom_
             cached_data["use_count"] = int(cached_data.get("use_count", 0)) + 1
             cached_data["last_used"] = time.time()
             _write_manifest(task_dir, cached_data)
+            current_job = CURRENT_JOB_ID.get()
+            already_sent = (
+                current_job
+                and str(cached_data.get("sending_target")) == str(target)
+                and current_job in (
+                    cached_data.get("sent_job_id"),
+                    cached_data.get("sending_job_id"),
+                )
+            )
             await edit_status(
                 status_message,
-                f"♻️ 命中缓存：{len(cached_files)} 个文件\n开始上传..."
+                f"♻️ 命中缓存：{len(cached_files)} 个文件\n"
+                + ("本任务已发送，跳过重复上传。" if already_sent
+                   else "开始上传...")
             )
             set_job_stage("上传")
-            await upload_media_group(
-                cached_files,
-                target,
-                caption=_caption_with_name(
-                    clean_caption(
-                        next((msg_caption(m) for m in messages
-                              if msg_caption(m)), None)),
-                    custom_name,
-                ),
-                status_message=status_message,
-                kinds=cached_data.get("kinds")
-                or _derive_kinds_from_messages(cached_files, messages),
-            )
+            if not already_sent:
+                cached_data["sending_job_id"] = current_job
+                cached_data["sending_target"] = str(target)
+                _write_manifest(task_dir, cached_data)
+                await upload_media_group(
+                    cached_files,
+                    target,
+                    caption=_caption_with_name(
+                        clean_caption(
+                            next((msg_caption(m) for m in messages
+                                  if msg_caption(m)), None)),
+                        custom_name,
+                    ),
+                    status_message=status_message,
+                    kinds=cached_data.get("kinds")
+                    or _derive_kinds_from_messages(cached_files, messages),
+                )
+                cached_data["sent_job_id"] = current_job
+                _write_manifest(task_dir, cached_data)
             # 帖子转存完成后自动转存评论区媒体
             if comment_id is None and comments_state == "ok":
                 sent_post = cached_data.get("sent_post") or {}
@@ -4746,6 +4767,7 @@ async def transfer_worker(worker_id):
 
     while True:
         job = await JOB_QUEUE.get()
+        interrupted = False
         try:
             if job.cancelled or job.status == "已取消":
                 release_cache_reservation(job.cache_dir)
@@ -4788,7 +4810,6 @@ async def transfer_worker(worker_id):
                 CURRENT_JOB_ID.reset(token)
 
             result = False
-            interrupted = False
             retryable = False
             try:
                 result = await job.task
@@ -4875,6 +4896,11 @@ async def transfer_worker(worker_id):
             # 网络/Telegram 临时中断时，worker 仍在运行则重新放回 FIFO。
             # 如果整个进程正在退出，不会执行到这里的下一轮；queue.json 已保留任务，
             # 下一次启动会自动恢复。
+            if interrupted:
+                # 进程正在退出：停 worker，不启动下一个任务。
+                # 当前任务已保留在 queue.json，下次启动自动恢复。
+                logging.info("Queue worker %s stopping (shutdown).", worker_id)
+                return
             if job.status == "排队中" and not job.cancelled:
                 await asyncio.sleep(5)
                 await JOB_QUEUE.put(job)
