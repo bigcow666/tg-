@@ -268,13 +268,98 @@ def view_logs():
         ["journalctl", "-u", SERVICE, "-n", "50", "--no-pager"])
 
 
+PROGRAM_FILES = (
+    "telegram_media_bot.py", "td_client.py", "td_login.py", "tg.py",
+    "install_telegram_media_bot.sh", "README.md", "config.example.json",
+)
+
+
+# 依赖自检：模块名 -> pip 包名。快速更新时逐个 import 检查，
+# 缺哪个装哪个，不用跑完整安装。
+DEPENDENCY_CHECKS = (
+    ("PIL", "pillow"),
+    ("hachoir", "hachoir"),
+    ("aiohttp", "aiohttp"),
+    ("tdjson", "tdjson==1.8.72"),
+    ("yt_dlp", "yt-dlp[default,curl-cffi]"),
+    ("curl_cffi", "curl-cffi"),
+    ("Cryptodome", "pycryptodomex"),
+)
+
+
+def ensure_dependencies(python):
+    missing = []
+    for module, package in DEPENDENCY_CHECKS:
+        result = subprocess.run(
+            [python, "-c", f"import {module}"],
+            capture_output=True)
+        if result.returncode != 0:
+            missing.append(package)
+    if not missing:
+        return
+    print(f">>> 检测到缺失依赖，正在安装：{', '.join(missing)}")
+    pip = str(Path(python).with_name("pip"))
+    result = subprocess.run(
+        [pip, "install", "--quiet", *missing],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"⚠️ 依赖安装失败，请跑一次完整安装：{result.stderr.strip()[-300:]}")
+
+
+def fast_update():
+    """已安装时快速更新：只拉程序文件 + 重启，不走 apt/pip 全程。
+    配置、登录、缓存不动；依赖有新增时再跑完整安装。"""
+    import urllib.request
+    app = app_dir()
+    print(">>> 正在拉取最新程序文件...")
+    for name in PROGRAM_FILES:
+        url = f"https://raw.githubusercontent.com/bigcow666/tg-/main/{name}"
+        try:
+            data = urllib.request.urlopen(url, timeout=30).read()
+        except Exception as e:
+            print(f"❌ 下载 {name} 失败：{e}，已中止更新。")
+            return
+        (app / name).write_bytes(data)
+        print(f"  ✓ {name}")
+    venv_python = app / "venv" / "bin" / "python"
+    python = str(venv_python) if venv_python.exists() else sys.executable
+    ensure_dependencies(python)
+    check = subprocess.run(
+        [python, "-m", "py_compile",
+         str(app / "telegram_media_bot.py"),
+         str(app / "td_client.py"),
+         str(app / "td_login.py"),
+         str(app / "tg.py")],
+        capture_output=True, text=True)
+    if check.returncode != 0:
+        print(f"❌ 新程序语法检查失败，未重启：{check.stderr.strip()}")
+        return
+    shortcut = Path("/usr/local/bin/tg")
+    try:
+        shutil.copy2(app / "tg.py", shortcut)
+        shortcut.chmod(0o755)
+    except OSError:
+        pass
+    restart_now()
+    print("✅ 更新完成（配置沿用，未清空）。")
+
+
 def install_bot(installed):
     if installed:
-        answer = prompt(
-            "⚠️ 检测到本机已安装，确认重新运行安装脚本吗？"
-            "[y/N] (回车取消): ").lower()
-        if answer != "y":
+        print("--------------------------------------------------")
+        print("  [1] 快速更新（只拉程序文件、补缺失依赖，几秒）")
+        print("  [2] 完整安装（apt/pip 全升级，几分钟，配置沿用）")
+        print("  [0] 取消，返回主菜单")
+        print("--------------------------------------------------")
+        choice = prompt("请输入序号 [0-2] (直接回车默认 [1]): ") or "1"
+        if choice == "0":
             print("已取消操作。")
+            return
+        if choice == "1":
+            fast_update()
+            return
+        if choice != "2":
+            print("❌ 无效输入，已取消操作。")
             return
     print(">>> 正在拉取并运行安装脚本...")
     subprocess.run(
