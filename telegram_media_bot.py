@@ -4617,6 +4617,54 @@ async def clearcache_handler(event):
     )
 
 
+
+def parse_link_tasks(text):
+    """把一条消息切成逐个任务：按链接出现顺序，每条链接只取它后面
+    到下一条链接之间的 -n 名字，复制一堆任务一次发也能分开下载。"""
+    text = text or ""
+    found = []  # (start, end, kind, link)
+    for match in MEDIA_URL_RE.finditer(text):
+        found.append((match.start(), match.end(), "media", match.group(0)))
+    for match in TG_LINK_RE.finditer(text):
+        if parse_message_link(match.group(0)):
+            found.append(
+                (match.start(), match.end(), "tg", match.group(0).strip()))
+    spans = [(start, end) for start, end, _, _ in found]
+    for match in WEB_URL_RE.finditer(text):
+        url = match.group(0).rstrip(").,，。、;；:：!！?？]}>\"'")
+        if not url or "t.me/" in url or parse_message_link(url):
+            continue
+        if any(match.start() < end and start < match.end()
+               for start, end in spans):
+            continue
+        found.append((match.start(), match.start() + len(url), "web", url))
+    found.sort(key=lambda item: item[0])
+
+    tasks = []
+    seen = set()
+    for index, (start, end, kind, link) in enumerate(found):
+        if link in seen:
+            continue
+        seen.add(link)
+        tail_end = found[index + 1][0] if index + 1 < len(found) else len(text)
+        tail = text[end:tail_end]
+        custom_name = None
+        name_match = re.search(r"(?:^|[\s。，、；：])\s*-n\s+(.+)", tail, re.DOTALL)
+        if name_match:
+            # 名字只取一行，避免把下一条任务前的用户名等文字串进来
+            custom_name = name_match.group(1).split("\n")[0].strip() or None
+        flag_zone = re.split(r"(?:^|[\s。，、；：])\s*-n\s+", tail, maxsplit=1)[0]
+        tasks.append({
+            "kind": kind,
+            "link": link,
+            "custom_name": custom_name,
+            "tail": tail,
+            "with_comments": bool(re.search(r"(?:^|[\s。，、；：])-c(?:\s|$)", flag_zone)),
+            "force_user": bool(re.search(r"(?:^|[\s。，、；：])-r(?:\s|$)", flag_zone)),
+        })
+    return tasks
+
+
 async def link_handler(event):
     global BATCH_TOTAL, BATCH_COMPLETED, BATCH_FAILED, BATCH_CANCELLED
     global GLOBAL_STATUS_MESSAGE, GLOBAL_STATUS_CHAT_ID, GLOBAL_STATUS_MESSAGE_ID, GLOBAL_LAST_USER_MESSAGE_ID
@@ -4626,43 +4674,10 @@ async def link_handler(event):
     if event.raw_text.startswith("/"):
         return
 
-    # 媒体直链（m3u8 / mp4 / 图片等）与网页链接，与 TG 链接共用同一
-    # 任务队列：统一排队、状态、取消与失败列表。
-    media_urls = extract_media_urls(event.raw_text)
-    web_urls = extract_web_urls(event.raw_text)
-    name_match = re.search(r"\s-n\s+(.+)$", event.raw_text, re.DOTALL)
-    custom_name = name_match.group(1).strip() if name_match else None
-
-    # 一条消息中允许粘贴任意多个 Telegram 链接。
-    links = []
-    seen = set()
-
-    # 检查整条消息是否带有全局的 -r 强制指令
-    global_force_user = bool(re.search(r"\b-r\b", event.raw_text))
-    global_with_comments = bool(re.search(r"\b-c\b", event.raw_text))
-
-    for match in TG_LINK_RE.finditer(event.raw_text):
-        link_text = match.group(0)
-        parsed = parse_message_link(link_text)
-        if not parsed:
-            continue
-
-        normalized = link_text.strip()
-
-        # 如果整条消息带 -r，或者当前链接后面紧跟 -r，就给该链接字符串打上标记
-        tail = event.raw_text[match.end():]
-        if global_force_user or re.match(r"^[ \t]+-r\b", tail):
-            if not normalized.endswith(" -r"):
-                normalized += " -r"
-        if global_with_comments or re.match(r"^[ \t]+-c\b", tail):
-            if not normalized.endswith(" -c"):
-                normalized += " -c"
-
-        if normalized not in seen:
-            seen.add(normalized)
-            links.append((normalized, parsed))
-
-    if not links and not media_urls and not web_urls:
+    # 一条消息可复制一堆任务：逐个链接切分，各带自己的 -n 名字，
+    # 按贴的顺序入队分开下载（媒体直链/网页链接/TG 链接同一队列）。
+    tasks = parse_link_tasks(event.raw_text)
+    if not tasks:
         return
 
     # 如果上一批已经全部结束，新来的链接开启新的一批统计。
@@ -4677,61 +4692,42 @@ async def link_handler(event):
     # 状态消息永远移动到“最新链接”下面。
     await create_or_move_global_status(event, force_new=True)
 
-    # 媒体直链入队（与 TG 链接同批统计、同一状态消息）
-    for media_url in media_urls:
-        media_job_id = uuid.uuid4().hex
-        media_job = TransferJob(
-            job_id=media_job_id,
-            user_id=event.sender_id,
-            link=media_url,
-            event=event,
-            kind="media",
-            custom_name=custom_name,
-        )
-        JOBS[media_job_id] = media_job
-        USER_JOBS.setdefault(event.sender_id, []).append(media_job_id)
-        BATCH_TOTAL += 1
-        await JOB_QUEUE.put(media_job)
-
-    # 网页链接入队（与直链同批统计、同一状态消息）
-    for web_url in web_urls:
-        web_job_id = uuid.uuid4().hex
-        web_job = TransferJob(
-            job_id=web_job_id,
-            user_id=event.sender_id,
-            link=web_url,
-            event=event,
-            kind="web",
-            custom_name=custom_name,
-        )
-        JOBS[web_job_id] = web_job
-        USER_JOBS.setdefault(event.sender_id, []).append(web_job_id)
-        BATCH_TOTAL += 1
-        await JOB_QUEUE.put(web_job)
-
-    for link_text, (peer, message_id) in links:
+    for task in tasks:
+        kind = task["kind"]
+        link = task["link"]
+        cached_dir = None
+        if kind == "tg":
+            parsed = parse_message_link(link)
+            if not parsed:
+                continue
+            peer, message_id = parsed
+            if task["force_user"] and not link.endswith(" -r"):
+                link += " -r"
+            if task["with_comments"] and not link.endswith(" -c"):
+                link += " -c"
+            # 评论链接尚未解析讨论群，不能用频道帖子 ID 预登记缓存
+            cached_dir = (
+                None
+                if parse_comment_id(link) is not None
+                else note_new_cache_task(peer, message_id)
+            )
         job_id = uuid.uuid4().hex
-        # 评论链接尚未解析讨论群，不能用频道帖子 ID 预登记缓存
-        cached_dir = (
-            None
-            if parse_comment_id(link_text) is not None
-            else note_new_cache_task(peer, message_id)
-        )
         job = TransferJob(
             job_id=job_id,
             user_id=event.sender_id,
-            link=link_text,
+            link=link,
             event=event,
+            kind=kind,
             cache_dir=str(cached_dir) if cached_dir else None,
-            custom_name=custom_name,
+            custom_name=task["custom_name"],
         )
         if cached_dir:
             reserve_cache(cached_dir)
-
         JOBS[job_id] = job
         USER_JOBS.setdefault(event.sender_id, []).append(job_id)
         BATCH_TOTAL += 1
         await JOB_QUEUE.put(job)
+
 
     save_persistent_queue()
     await refresh_global_status()
