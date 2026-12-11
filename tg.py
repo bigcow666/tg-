@@ -304,7 +304,6 @@ def uninstall_bot(path):
         unit.unlink(missing_ok=True)
         subprocess.run(["systemctl", "daemon-reload"],
                        capture_output=True)
-    Path("/usr/local/bin/tg").unlink(missing_ok=True)
     # 只删安装脚本装进来的东西（程序文件 + venv），不碰系统包；
     # 彻底卸载再加机器人自己的数据（配置/登录/缓存/队列），
     # 程序目录里其他无关文件一律保留，目录空了才删目录本身。
@@ -325,7 +324,8 @@ def uninstall_bot(path):
         print("✅ 已彻底卸载，程序及保存的配置与登录状态已全部删除。")
     else:
         print("✅ 程序已卸载，配置与登录状态已保留，下次重装可直接沿用。")
-    print("💡 快捷命令 tg 已删除，如需重装请重新运行安装命令。")
+    print("💡 快捷命令 tg 仍保留，输入 tg 打开菜单选 [1] 即可重装；")
+    print("   如需一并删除请执行: rm -f /usr/local/bin/tg")
     raise SystemExit(0)
 
 
