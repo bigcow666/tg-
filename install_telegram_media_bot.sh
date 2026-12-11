@@ -85,7 +85,6 @@ apt-get install -y \
     ffmpeg \
     ca-certificates \
     curl \
-    openssl \
     wget
 
 echo "[4/10] 创建 Python 虚拟环境..."
@@ -125,7 +124,6 @@ PY
 ffmpeg -version | head -n 1
 ffprobe -version | head -n 1
 curl --version | head -n 1
-openssl version
 
 echo "[7/10] 交互式配置机器人参数..."
 # 管道运行（curl | bash）时 stdin 是脚本本身，下面每个 read 都单独

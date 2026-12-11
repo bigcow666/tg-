@@ -3035,8 +3035,9 @@ async def download_image_url(url, dest_dir):
 async def download_stream_url(url, dest_dir):
     """流媒体/视频直链下载，返回文件路径。
 
-    m3u8/mpd/单文件直链统一走 yt-dlp（2026-12-11 实测：加密 m3u8
-    yt-dlp 能正常识别为一条 HLS 流并下载，内部调 ffmpeg 拉流）。
+    m3u8/mpd/单文件直链统一走 yt-dlp。分片流（m3u8/mpd）先开
+    3 路并发下载，失败自动降 1 路重试一次（照 FetchV 的自适应
+    打法：被源站限速时降速保成功）；单文件直链不受并发参数影响。
     """
     dest_dir = Path(dest_dir)
     base_cmd = [
@@ -3049,24 +3050,28 @@ async def download_stream_url(url, dest_dir):
         "-o", str(dest_dir / "media.%(ext)s"),
     ]
     last_error = ""
-    for fmt in YTDLP_FORMATS:
-        proc = await asyncio.create_subprocess_exec(
-            *base_cmd, "-f", fmt, url,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode == 0:
-            files = [
-                p for p in dest_dir.glob("media.*")
-                if p.is_file()
-                and p.stat().st_size > 0
-                and p.suffix.lower()
-                not in MEDIA_IMAGE_SUFFIXES + (".part", ".ytdl")
-            ]
-            if files:
-                return max(files, key=lambda p: p.stat().st_size)
-        last_error = stderr.decode("utf-8", errors="ignore").strip()
+    for fragments in (3, 1):
+        if fragments == 1:
+            logging.warning("yt-dlp 3 路并发下载失败，降 1 路重试：%s", url)
+        for fmt in YTDLP_FORMATS:
+            proc = await asyncio.create_subprocess_exec(
+                *base_cmd, "--concurrent-fragments", str(fragments),
+                "-f", fmt, url,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode == 0:
+                files = [
+                    p for p in dest_dir.glob("media.*")
+                    if p.is_file()
+                    and p.stat().st_size > 0
+                    and p.suffix.lower()
+                    not in MEDIA_IMAGE_SUFFIXES + (".part", ".ytdl")
+                ]
+                if files:
+                    return max(files, key=lambda p: p.stat().st_size)
+            last_error = stderr.decode("utf-8", errors="ignore").strip()
     raise RuntimeError("yt-dlp 下载失败：" + last_error[-300:])
 
 

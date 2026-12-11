@@ -253,7 +253,7 @@ cp /etc/tg-media-bot/config.json /root/config-backup.json
 rm -rf /etc/tg-media-bot
 ```
 
-系统依赖（ffmpeg、curl、openssl 等）是系统共用工具，不要卸载。
+系统依赖（ffmpeg、curl 等）是系统共用工具，不要卸载。
 
 ---
 
