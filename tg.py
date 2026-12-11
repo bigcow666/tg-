@@ -270,7 +270,7 @@ def view_logs():
 
 PROGRAM_FILES = (
     "telegram_media_bot.py", "td_client.py", "td_login.py", "tg.py",
-    "install_telegram_media_bot.sh", "README.md", "config.example.json",
+    "config.example.json",
 )
 
 
