@@ -491,13 +491,17 @@ class TdClient:
         total = file_obj.get("size") or 0
         done = asyncio.get_running_loop().create_future()
         state = {"path": None}
+        progress = {"size": 0, "at": time.monotonic()}
 
         def _cb(f):
             local = f.get("local") or {}
+            downloaded = local.get("downloaded_size") or 0
+            if downloaded > progress["size"]:
+                progress["size"] = downloaded
+                progress["at"] = time.monotonic()
             if progress_cb is not None:
                 try:
-                    progress_cb(local.get("downloaded_size") or 0,
-                                f.get("size") or total)
+                    progress_cb(downloaded, f.get("size") or total)
                 except Exception:
                     pass
             if local.get("is_downloading_completed"):
@@ -511,8 +515,7 @@ class TdClient:
                 if loop is not None:
                     loop.call_soon_threadsafe(_complete)
 
-        self._file_cbs[file_id] = _cb
-        try:
+        async def _start():
             res = await self.call({
                 "@type": "downloadFile",
                 "file_id": file_id,
@@ -523,9 +526,54 @@ class TdClient:
             })
             local = res.get("local") or {}
             if local.get("is_downloading_completed"):
-                return Path(local["path"])
-            await asyncio.wait_for(done, timeout=3600)
-            return Path(state["path"])
+                return local["path"]
+            return None
+
+        self._file_cbs[file_id] = _cb
+        try:
+            path = await _start()
+            if path:
+                return Path(path)
+            # 卡住检测：进度 2 分钟不涨就取消并重新下载该文件，
+            # 最多重启 3 次；总时长上限仍为 1 小时。
+            deadline = time.monotonic() + 3600
+            restarts = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError(
+                        f"download timed out: file_id={file_id}")
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(done),
+                        timeout=min(10, remaining))
+                    return Path(state["path"])
+                except asyncio.TimeoutError:
+                    if done.done():
+                        return Path(state["path"])
+                    if time.monotonic() - progress["at"] < 120:
+                        continue
+                    if restarts >= 3:
+                        raise asyncio.TimeoutError(
+                            f"download stalled: file_id={file_id} "
+                            f"at {progress['size']} bytes")
+                    restarts += 1
+                    logging.warning(
+                        "Download stalled at %s bytes, restarting "
+                        "(%s/3): file_id=%s",
+                        progress["size"], restarts, file_id)
+                    try:
+                        await self.call({
+                            "@type": "cancelDownloadFile",
+                            "file_id": file_id,
+                            "only_if_pending": False,
+                        })
+                    except Exception:
+                        pass
+                    progress["at"] = time.monotonic()
+                    path = await _start()
+                    if path:
+                        return Path(path)
         finally:
             self._file_cbs.pop(file_id, None)
 
