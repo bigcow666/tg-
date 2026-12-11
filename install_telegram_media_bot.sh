@@ -100,30 +100,8 @@ echo "[5/10] 安装 Python 依赖..."
     hachoir \
     aiohttp \
     "tdjson==1.8.72" \
-    "yt-dlp[default,curl-cffi]"
-
-# m3u8 下载器 N_m3u8DL-RE：自己解析播放列表，缺 TARGETDURATION 的
-# 不规范列表 yt-dlp 下不了、它能下。装到程序目录，重跑脚本即升级；
-# 下载失败不中断安装（机器人会自动回退 yt-dlp）。
-echo "安装 N_m3u8DL-RE（m3u8 下载）..."
-NRE_VERSION="v0.6.0-beta"
-NRE_DATE="20260629"
-case "$(uname -m)" in
-    x86_64)        NRE_ARCH="linux-x64" ;;
-    aarch64|arm64) NRE_ARCH="linux-arm64" ;;
-    *)             NRE_ARCH="" ;;
-esac
-if [ -n "$NRE_ARCH" ]; then
-    if curl -fsSL "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/${NRE_VERSION}/N_m3u8DL-RE_${NRE_VERSION}_${NRE_ARCH}_${NRE_DATE}.tar.gz" \
-        | tar -xz -C "$APP_DIR" N_m3u8DL-RE; then
-        chmod +x "$APP_DIR/N_m3u8DL-RE"
-        echo "✓ N_m3u8DL-RE ${NRE_VERSION}（${NRE_ARCH}）已安装"
-    else
-        echo "⚠️  N_m3u8DL-RE 下载失败，m3u8 将回退 yt-dlp 下载（重跑本脚本可重试）"
-    fi
-else
-    echo "⚠️  未知架构 $(uname -m)，跳过 N_m3u8DL-RE，m3u8 将回退 yt-dlp 下载"
-fi
+    "yt-dlp[default,curl-cffi]" \
+    pycryptodomex
 
 echo "[6/10] 检查环境..."
 "$VENV/bin/python" - <<'PY'
@@ -133,6 +111,7 @@ import hachoir
 import aiohttp
 import yt_dlp
 import curl_cffi
+import Cryptodome
 import importlib.metadata
 
 print("Python   :", sys.version.split()[0])
@@ -142,16 +121,12 @@ print("hachoir  : OK")
 print("aiohttp  :", aiohttp.__version__)
 print("yt-dlp   :", yt_dlp.version.__version__)
 print("curl-cffi:", curl_cffi.__version__)
+print("pycryptodomex:", Cryptodome.__version__)
 PY
 
 ffmpeg -version | head -n 1
 ffprobe -version | head -n 1
 curl --version | head -n 1
-if [ -x "$APP_DIR/N_m3u8DL-RE" ]; then
-    echo "N_m3u8DL-RE: $("$APP_DIR/N_m3u8DL-RE" --version 2>/dev/null | head -n 1)"
-else
-    echo "N_m3u8DL-RE: 未安装（m3u8 回退 yt-dlp）"
-fi
 
 echo "[7/10] 交互式配置机器人参数..."
 # 管道运行（curl | bash）时 stdin 是脚本本身，下面每个 read 都单独
