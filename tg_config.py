@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+机器人管理菜单（类似 xr 脚本的交互方式）。
+
+配置保存在 /etc/tg-media-bot/config.json（或环境变量 TG_BOT_CONFIG
+指定的文件）。本脚本运行后出菜单，改完自动校验格式、写回文件，
+并询问是否立即重启服务生效，不用手动编辑 JSON：
+
+    1. 安装 / 更新（拉取并运行安装脚本；已有配置时沿用、不清空）
+    2. 查看配置与服务状态
+    3. 改目标频道（DEFAULT_TARGET_CHAT_ID）
+    4. 改授权名单（ALLOWED_USERS）
+    5. 改缓存上限（MAX_CACHE_GB）
+    6. 改 BOT_TOKEN
+    7. 改 API_ID / API_HASH
+    8. 个人号登录 / 换号（调用 td_login.py）
+    9. 重启服务
+    10. 查看最近日志
+    11. 卸载
+    0. 退出
+
+用法：安装后在终端输入 tg 呼出本菜单（或在程序目录运行
+    ./venv/bin/python tg_config.py）。
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SERVICE = "tg-media-bot"
+
+
+def config_path():
+    if os.environ.get("TG_BOT_CONFIG"):
+        return Path(os.environ["TG_BOT_CONFIG"])
+    return Path("/etc/tg-media-bot/config.json")
+
+
+def load_config(path):
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except PermissionError:
+        raise SystemExit(f"没有权限读取 {path}，请用 root 运行本脚本。")
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"配置文件 {path} 不是合法 JSON：{e}")
+
+
+def save_config(path, cfg):
+    backup = path.with_suffix(".json.bak")
+    if path.exists() and not backup.exists():
+        shutil.copy2(path, backup)
+    path.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def mask(value, keep=6):
+    text = str(value or "")
+    if len(text) <= keep:
+        return text
+    return text[:keep] + "…"
+
+
+def show_config(cfg):
+    users = cfg.get("ALLOWED_USERS") or []
+    print()
+    print(f"  API_ID                : {cfg.get('API_ID')}")
+    print(f"  API_HASH              : {mask(cfg.get('API_HASH'))}")
+    print(f"  BOT_TOKEN             : {mask(cfg.get('BOT_TOKEN'), 10)}")
+    print(f"  授权名单 ALLOWED_USERS : {', '.join(str(u) for u in users)}")
+    print(f"  目标频道 TARGET_CHAT   : {cfg.get('DEFAULT_TARGET_CHAT_ID')}")
+    print(f"  缓存上限 MAX_CACHE_GB  : {cfg.get('MAX_CACHE_GB')}")
+
+
+def prompt(text):
+    try:
+        return input(text).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise SystemExit(0)
+
+
+def restart_service():
+    if not shutil.which("systemctl"):
+        print("未找到 systemctl，请手动重启机器人使配置生效。")
+        return
+    answer = prompt("立即重启服务使配置生效？[Y/n] ").lower()
+    if answer in ("n", "no"):
+        print("未重启，配置将在下次重启服务后生效。")
+        return
+    result = subprocess.run(
+        ["systemctl", "restart", SERVICE],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        print(f"重启失败：{result.stderr.strip()}")
+        return
+    state = subprocess.run(
+        ["systemctl", "is-active", SERVICE],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    print(f"服务已重启，状态：{state}")
+
+
+def edit_target(cfg):
+    current = cfg.get("DEFAULT_TARGET_CHAT_ID")
+    value = prompt(f"目标频道 ID（当前 {current}，回车取消）: ")
+    if not value:
+        return False
+    if not re.fullmatch(r"-?\d+", value):
+        print("❌ 目标频道 ID 必须是数字（频道一般是 -100 开头）。")
+        return False
+    cfg["DEFAULT_TARGET_CHAT_ID"] = int(value)
+    return True
+
+
+def edit_users(cfg):
+    current = ", ".join(str(u) for u in cfg.get("ALLOWED_USERS") or [])
+    print(f"当前授权名单：{current}")
+    value = prompt("新的授权名单（多个 ID 用逗号分隔，回车取消）: ")
+    if not value:
+        return False
+    parts = [p.strip() for p in value.replace("，", ",").split(",") if p.strip()]
+    if not parts or not all(p.isdigit() for p in parts):
+        print("❌ 授权名单必须是数字 ID，多个用逗号分隔。")
+        return False
+    cfg["ALLOWED_USERS"] = list(dict.fromkeys(int(p) for p in parts))
+    return True
+
+
+def edit_cache(cfg):
+    current = cfg.get("MAX_CACHE_GB")
+    value = prompt(f"缓存上限 GB（当前 {current}，回车取消）: ")
+    if not value:
+        return False
+    if not value.isdigit() or int(value) <= 0:
+        print("❌ 缓存上限必须是正整数（GB）。")
+        return False
+    cfg["MAX_CACHE_GB"] = int(value)
+    return True
+
+
+def edit_token(cfg):
+    print(f"当前 BOT_TOKEN：{mask(cfg.get('BOT_TOKEN'), 10)}")
+    value = prompt("新的 BOT_TOKEN（@BotFather 获取，回车取消）: ")
+    if not value:
+        return False
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", value):
+        print("❌ BOT_TOKEN 格式错误，应为 数字:字母数字_-。")
+        return False
+    cfg["BOT_TOKEN"] = value
+    return True
+
+
+def edit_api(cfg):
+    print(f"当前 API_ID：{cfg.get('API_ID')}，API_HASH：{mask(cfg.get('API_HASH'))}")
+    api_id = prompt("新的 API_ID（回车保持不变）: ")
+    api_hash = prompt("新的 API_HASH（回车保持不变）: ")
+    if not api_id and not api_hash:
+        return False
+    if api_id:
+        if not api_id.isdigit():
+            print("❌ API_ID 必须是数字。")
+            return False
+        cfg["API_ID"] = int(api_id)
+    if api_hash:
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
+            print("❌ API_HASH 必须是 32 个十六进制字符。")
+            return False
+        cfg["API_HASH"] = api_hash
+    return True
+
+
+EDITORS = {
+    "3": edit_target,
+    "4": edit_users,
+    "5": edit_cache,
+    "6": edit_token,
+    "7": edit_api,
+}
+
+INSTALL_URL = (
+    "https://raw.githubusercontent.com/bigcow666/tg-/main/"
+    "install_telegram_media_bot.sh"
+)
+
+
+def service_state():
+    if not shutil.which("systemctl"):
+        return "未知（无 systemctl）"
+    state = subprocess.run(
+        ["systemctl", "is-active", SERVICE],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    return state or "未知"
+
+
+def pause_return():
+    prompt("\n按回车返回主菜单...")
+
+
+def view_status(cfg):
+    print(f"  服务状态              : {service_state()}")
+    show_config(cfg)
+
+
+def run_td_login():
+    script = Path(__file__).resolve().parent / "td_login.py"
+    if not script.exists():
+        print(f"❌ 找不到 {script}，请先运行安装脚本。")
+        return
+    subprocess.run([sys.executable, str(script)])
+
+
+def restart_now():
+    if not shutil.which("systemctl"):
+        print("未找到 systemctl，请手动重启机器人。")
+        return
+    result = subprocess.run(
+        ["systemctl", "restart", SERVICE],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        print(f"重启失败：{result.stderr.strip()}")
+        return
+    print(f"服务已重启，状态：{service_state()}")
+
+
+def view_logs():
+    if not shutil.which("journalctl"):
+        print("未找到 journalctl。")
+        return
+    subprocess.run(
+        ["journalctl", "-u", SERVICE, "-n", "50", "--no-pager"])
+
+
+def install_bot(installed):
+    if installed:
+        answer = prompt(
+            "⚠️ 检测到本机已安装，确认重新运行安装脚本吗？"
+            "[y/N] (回车取消): ").lower()
+        if answer != "y":
+            print("已取消操作。")
+            return
+    print(">>> 正在拉取并运行安装脚本...")
+    subprocess.run(
+        f"curl -fsSL {INSTALL_URL} | bash", shell=True)
+
+
+def uninstall_bot(path):
+    print("--------------------------------------------------")
+    print("  [1] 卸载程序，保留配置与登录状态（重装可直接沿用）")
+    print("  [2] 彻底卸载，程序、配置、缓存、登录状态全部删除")
+    print("  [0] 取消卸载，返回主菜单")
+    print("--------------------------------------------------")
+    choice = prompt("请输入序号 [0-2] (直接回车默认 [1]): ") or "1"
+    if choice == "0":
+        print("已取消卸载。")
+        return
+    if choice not in ("1", "2"):
+        print("❌ 无效输入，已取消卸载。")
+        return
+    app_dir = Path(__file__).resolve().parent
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "stop", SERVICE],
+                       capture_output=True)
+        subprocess.run(["systemctl", "disable", SERVICE],
+                       capture_output=True)
+        unit = Path(f"/etc/systemd/system/{SERVICE}.service")
+        unit.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "daemon-reload"],
+                       capture_output=True)
+    Path("/usr/local/bin/tg").unlink(missing_ok=True)
+    # 只删安装脚本装进来的东西（程序文件 + venv），不碰系统包；
+    # 彻底卸载再加机器人自己的数据（配置/登录/缓存/队列），
+    # 程序目录里其他无关文件一律保留，目录空了才删目录本身。
+    for name in ("telegram_media_bot.py", "td_client.py",
+                 "td_login.py", "tg_config.py", "README.md",
+                 "config.example.json", "install_telegram_media_bot.sh"):
+        (app_dir / name).unlink(missing_ok=True)
+    shutil.rmtree(app_dir / "venv", ignore_errors=True)
+    shutil.rmtree(app_dir / "__pycache__", ignore_errors=True)
+    if choice == "2":
+        shutil.rmtree(path.parent, ignore_errors=True)
+        for name in ("tdlib", "cache", "tasks"):
+            shutil.rmtree(app_dir / name, ignore_errors=True)
+        try:
+            app_dir.rmdir()
+        except OSError:
+            pass
+        print("✅ 已彻底卸载，程序及保存的配置与登录状态已全部删除。")
+    else:
+        print("✅ 程序已卸载，配置与登录状态已保留，下次重装可直接沿用。")
+    print("💡 快捷命令 tg 已删除，如需重装请重新运行安装命令。")
+    raise SystemExit(0)
+
+
+def main():
+    path = config_path()
+    cfg = load_config(path)
+    while True:
+        cfg = load_config(path)
+        installed = cfg is not None
+        subprocess.run(["clear"], check=False)
+        print("==================================================")
+        print("          tg媒体转发机器人 管理菜单")
+        print("  GitHub  : https://github.com/bigcow666/tg-")
+        print("  快捷命令: 随时在终端输入 tg 呼出本菜单")
+        if installed:
+            print(f"  服务状态: {service_state()}    目标频道: {cfg.get('DEFAULT_TARGET_CHAT_ID')}")
+        else:
+            print("  服务状态: 未安装（请选择 [1] 安装）")
+        print("==================================================")
+        if installed:
+            print("  1.  更新（沿用已有配置，不清空）")
+        else:
+            print("  1.  安装")
+        print("  2.  查看配置与服务状态")
+        print("  3.  改目标频道")
+        print("  4.  改授权名单")
+        print("  5.  改缓存上限")
+        print("  6.  改 BOT_TOKEN")
+        print("  7.  改 API_ID / API_HASH")
+        print("  8.  个人号登录 / 换号")
+        print("  9.  重启服务")
+        print("  10. 查看最近日志")
+        print("  11. 卸载")
+        print("  0.  退出")
+        print("==================================================")
+        choice = prompt("请输入序号 [0-11]: ")
+        if choice == "0":
+            return
+        if choice == "1":
+            install_bot(installed)
+        elif choice == "11":
+            uninstall_bot(path)
+        elif not installed:
+            print("❌ 未检测到已安装的配置，请先执行 [1] 安装。")
+            continue
+        elif choice == "2":
+            view_status(cfg)
+        elif choice in EDITORS:
+            if EDITORS[choice](cfg):
+                save_config(path, cfg)
+                print("✓ 配置已保存（原文件备份为 config.json.bak）。")
+                show_config(cfg)
+                restart_service()
+            else:
+                continue
+        elif choice == "8":
+            run_td_login()
+        elif choice == "9":
+            restart_now()
+        elif choice == "10":
+            view_logs()
+        else:
+            print("❌ 无效输入，请输入 0-11。")
+            continue
+        pause_return()
+
+
+if __name__ == "__main__":
+    main()

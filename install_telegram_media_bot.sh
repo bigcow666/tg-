@@ -67,7 +67,7 @@ MIGRATE_PY
     fi
 # <<< 修改结束
 # 直接下载仓库文件（不用 git）：机器人本体、TDLib 客户端、登录工具、安装脚本、README、配置模板
-for f in telegram_media_bot.py td_client.py td_login.py install_telegram_media_bot.sh README.md config.example.json; do
+for f in telegram_media_bot.py td_client.py td_login.py tg_config.py install_telegram_media_bot.sh README.md config.example.json; do
     curl -fsSL -o "$APP_DIR/$f" "https://raw.githubusercontent.com/bigcow666/tg-/main/$f"
 done
 
@@ -293,6 +293,7 @@ echo "[9/10] 检查机器人代码..."
 "$VENV/bin/python" -m py_compile "$APP"
 "$VENV/bin/python" -m py_compile "$APP_DIR/td_client.py"
 "$VENV/bin/python" -m py_compile "$APP_DIR/td_login.py"
+"$VENV/bin/python" -m py_compile "$APP_DIR/tg_config.py"
 if [ -f "$CONFIG" ]; then
     "$VENV/bin/python" -m json.tool "$CONFIG" > /dev/null
 fi
@@ -323,6 +324,13 @@ systemctl daemon-reload
 systemctl enable tg-media-bot
 systemctl restart tg-media-bot
 sleep 3
+
+# 快捷命令 tg：随时呼出管理菜单（改频道/授权/缓存、登录、重启、日志）
+cat > /usr/local/bin/tg <<EOF
+#!/usr/bin/env bash
+exec "$VENV/bin/python" "$APP_DIR/tg_config.py" "\$@"
+EOF
+chmod +x /usr/local/bin/tg
 
 echo ""
 echo "=========================================="

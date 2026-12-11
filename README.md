@@ -259,7 +259,15 @@ rm -rf /etc/tg-media-bot
 
 ## 修改配置
 
-如果需要修改配置参数（在 `/etc/tg-media-bot/config.json` 中）：
+推荐用管理菜单（类似 xr 脚本）：终端输入 `tg` 呼出菜单，可改目标频道、授权名单、缓存上限、BOT_TOKEN、API_ID/API_HASH，也能个人号登录、重启服务、看日志；改完自动校验并询问是否重启生效。
+
+也可以手动修改配置参数（在 `/etc/tg-media-bot/config.json` 中），各字段含义：
+
+- `API_ID` / `API_HASH`：Telegram 开发者平台的应用凭据（my.telegram.org 获取）
+- `BOT_TOKEN`：机器人令牌（@BotFather 获取）
+- `ALLOWED_USERS`：授权名单，能使用机器人的 Telegram 用户 ID 数组
+- `DEFAULT_TARGET_CHAT_ID`：默认目标频道/群组 ID（频道一般是 -100 开头）
+- `MAX_CACHE_GB`：缓存上限（GB），只作容量保底
 
 ```bash
 # 1. 编辑配置文件
