@@ -329,7 +329,28 @@ def uninstall_bot(path):
     raise SystemExit(0)
 
 
+def ensure_shortcut():
+    """菜单打开时自装 tg 快捷命令：缺了就补上，不用先选安装。"""
+    shortcut = Path(os.environ.get("TG_SHORTCUT_PATH", "/usr/local/bin/tg"))
+    if shortcut.exists():
+        return
+    try:
+        source = Path(__file__).resolve()
+        if source.is_file() and source != shortcut:
+            shutil.copy2(source, shortcut)
+        else:
+            import urllib.request
+            url = ("https://raw.githubusercontent.com/bigcow666/tg-"
+                   "/main/tg.py")
+            data = urllib.request.urlopen(url, timeout=15).read()
+            shortcut.write_bytes(data)
+        shortcut.chmod(0o755)
+    except Exception:
+        pass
+
+
 def main():
+    ensure_shortcut()
     path = config_path()
     cfg = load_config(path)
     while True:
