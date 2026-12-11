@@ -308,7 +308,7 @@ def uninstall_bot(path):
     # 彻底卸载再加机器人自己的数据（配置/登录/缓存/队列），
     # 程序目录里其他无关文件一律保留，目录空了才删目录本身。
     for name in ("telegram_media_bot.py", "td_client.py",
-                 "td_login.py", "tg.py", "README.md",
+                 "td_login.py", "tg.py", "tg_config.py", "README.md",
                  "config.example.json", "install_telegram_media_bot.sh"):
         (app / name).unlink(missing_ok=True)
     shutil.rmtree(app / "venv", ignore_errors=True)
@@ -317,6 +317,8 @@ def uninstall_bot(path):
         shutil.rmtree(path.parent, ignore_errors=True)
         for name in ("tdlib", "cache", "tasks"):
             shutil.rmtree(app / name, ignore_errors=True)
+        for name in ("bot.lock", "bot.log", "bot_users.json"):
+            (app / name).unlink(missing_ok=True)
         try:
             app.rmdir()
         except OSError:
