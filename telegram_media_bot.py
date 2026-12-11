@@ -2930,8 +2930,9 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
 # ============================================================
 # 媒体直链下载转发（m3u8 / mpd / 视频直链 / 图片直链）
 #
-# 收到媒体直链后：m3u8/mpd/视频文件直链用 yt-dlp 下载并合并为
-# mp4，图片直链直接下载，最后走 upload_media_group 发到目标频道
+# 收到媒体直链后：m3u8 交 N_m3u8DL-RE 下载（失败回退 yt-dlp），
+# mpd/视频文件直链用 yt-dlp 下载并合并为 mp4，图片直链直接下载，
+# 最后走 upload_media_group 发到目标频道
 # （视频自动带封面图，超过 SPLIT_SIZE_MB 的视频自动切片）。
 # 链接后加 -n 名字可手动命名。本节与客户端无关。
 # ============================================================
@@ -3062,15 +3063,160 @@ def _ytdlp_progress_text(line):
     return text
 
 
-async def download_stream_url(url, dest_dir, status_message=None):
+def _nre_binary():
+    """N_m3u8DL-RE 二进制路径：优先与主程序同目录（安装脚本下到这里），其次 PATH。"""
+    candidate = Path(__file__).resolve().parent / "N_m3u8DL-RE"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return shutil.which("N_m3u8DL-RE")
+
+
+_NRE_PROGRESS_RE = re.compile(r"(\d+)/(\d+)\s+([\d.]+)%")
+_NRE_SPEED_RE = re.compile(r"([\d.]+\s*[KMGT]?Bps)")
+_NRE_ETA_RE = re.compile(r"(\d{1,2}:\d{2}:\d{2})\s*$")
+
+
+def _nre_progress_text(text):
+    """把 N_m3u8DL-RE 的一行进度转成状态文本，解析不了返回 None。
+
+    它的进度行形如 "Vid ━━━ 4/8 50.00% 1.23MBps 00:01:23"，
+    百分比按分片数算（与 yt-dlp 分片流同口径）。
+    """
+    match = _NRE_PROGRESS_RE.search(text)
+    if not match:
+        return None
+    done, total, percent = match.groups()
+    out = (
+        f"{progress_bar(float(percent))} {float(percent):.1f}%"
+        f"（分片 {done}/{total}）"
+    )
+    speed = _NRE_SPEED_RE.search(text)
+    if speed:
+        out += f"\n速度 {speed.group(1).replace('Bps', 'B/s')}"
+    eta = _NRE_ETA_RE.search(text.strip())
+    if eta:
+        eta_text = eta.group(1)
+        if eta_text.startswith("00:"):
+            eta_text = eta_text[3:]
+        out += f" · 剩余 {eta_text}"
+    return out
+
+
+async def _download_m3u8_nre(url, dest_dir, status_message=None, headers=None,
+                             display_url=None):
+    """用 N_m3u8DL-RE 下载一条 m3u8 并合并为 mp4，返回文件路径。
+
+    它自己解析播放列表：缺 #EXT-X-TARGETDURATION 的不规范列表
+    yt-dlp 会认错结构（分片被当格式），它能正常下。3 路并发与
+    yt-dlp 分片流同档；进度解析其输出刷新状态消息。
+    """
+    binary = _nre_binary()
+    if not binary:
+        raise RuntimeError("N_m3u8DL-RE 未安装")
+    dest_dir = Path(dest_dir)
+    cmd = [
+        binary, url,
+        "--save-dir", str(dest_dir),
+        "--save-name", "media",
+        "--thread-count", "3",
+        "--auto-select",
+        "--no-ansi-color",
+        "--no-log",
+        "--disable-update-check",
+        "--write-meta-json", "false",
+        "-M", "format=mp4:muxer=ffmpeg",
+    ]
+    for name, value in (headers or {}).items():
+        cmd += ["-H", f"{name}: {value}"]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        limit=1024 * 1024,
+    )
+    output_tail = ""
+    last_update = 0.0
+    try:
+        buffer = b""
+        while True:
+            chunk = await proc.stdout.read(4096)
+            if not chunk:
+                break
+            buffer += chunk
+            # 进度条用 \r 原地刷新，按 \r/\n 切行才能实时拿到
+            parts = re.split(rb"[\r\n]", buffer)
+            buffer = parts.pop()
+            for raw in parts:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                output_tail = (output_tail + line + "\n")[-2000:]
+                if not status_message:
+                    continue
+                now = time.monotonic()
+                if now - last_update < 1.0:
+                    continue
+                progress = _nre_progress_text(line)
+                if not progress:
+                    continue
+                last_update = now
+                try:
+                    await edit_status(
+                        status_message,
+                        f"⬇️ 正在下载：\n{display_url or url}\n{progress}",
+                    )
+                except Exception:
+                    pass
+        await proc.wait()
+    except asyncio.CancelledError:
+        # /cancel 时把下载进程一起杀掉，别留孤儿在后台继续下
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+    if proc.returncode == 0:
+        files = [
+            f for f in dest_dir.glob("media.*")
+            if f.is_file()
+            and f.stat().st_size > 0
+            and f.suffix.lower() not in MEDIA_IMAGE_SUFFIXES + (".part", ".json")
+        ]
+        if files:
+            return max(files, key=lambda f: f.stat().st_size)
+    raise RuntimeError("N_m3u8DL-RE 下载失败：" + output_tail.strip()[-300:])
+
+
+async def download_stream_url(url, dest_dir, status_message=None,
+                              headers=None, force_nre=False, display_url=None):
     """流媒体/视频直链下载，返回文件路径。
 
-    m3u8/mpd/单文件直链统一走 yt-dlp。分片流（m3u8/mpd）先开
-    3 路并发下载，失败自动降 1 路重试一次（照 FetchV 的自适应
-    打法：被源站限速时降速保成功）；单文件直链不受并发参数影响。
-    下载进度解析 yt-dlp 输出刷新状态消息。
+    m3u8（直链，或网页解析出的单流 m3u8 经 force_nre 转交）先用
+    N_m3u8DL-RE 下载，失败或未安装时回退 yt-dlp 保底；mpd/单文件
+    直链走 yt-dlp。yt-dlp 分片流先开 3 路并发，失败自动降 1 路
+    重试一次（照 FetchV 的自适应打法：被源站限速时降速保成功）；
+    单文件直链不受并发参数影响。下载进度解析输出刷新状态消息。
     """
     dest_dir = Path(dest_dir)
+    if force_nre or _media_url_suffix(url) == ".m3u8":
+        try:
+            return await _download_m3u8_nre(
+                url, dest_dir, status_message=status_message,
+                headers=headers, display_url=display_url,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.warning("N_m3u8DL-RE 下载失败，回退 yt-dlp：%s（%s）", url, e)
+            # 清掉它留下的半成品，免得 yt-dlp 下完后挑文件挑错
+            for leftover in dest_dir.glob("media*"):
+                try:
+                    if leftover.is_dir():
+                        shutil.rmtree(leftover, ignore_errors=True)
+                    else:
+                        leftover.unlink()
+                except Exception:
+                    pass
     base_cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist",
@@ -3091,43 +3237,53 @@ async def download_stream_url(url, dest_dir, status_message=None):
                 "-f", fmt, url,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=1024 * 1024,
             )
             stderr_task = asyncio.create_task(proc.stderr.read())
             last_update = 0.0
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
-                if not status_message:
-                    continue
-                now = time.monotonic()
-                if now - last_update < 1.0:
-                    continue
-                progress = _ytdlp_progress_text(
-                    raw.decode("utf-8", errors="replace")
-                )
-                if not progress:
-                    continue
-                last_update = now
-                label = "⬇️ 正在下载" if fragments == 3 else "⬇️ 正在下载（降速重试）"
-                try:
-                    await edit_status(
-                        status_message, f"{label}：\n{url}\n{progress}"
+            try:
+                while True:
+                    raw = await proc.stdout.readline()
+                    if not raw:
+                        break
+                    if not status_message:
+                        continue
+                    now = time.monotonic()
+                    if now - last_update < 1.0:
+                        continue
+                    progress = _ytdlp_progress_text(
+                        raw.decode("utf-8", errors="replace")
                     )
+                    if not progress:
+                        continue
+                    last_update = now
+                    label = "⬇️ 正在下载" if fragments == 3 else "⬇️ 正在下载（降速重试）"
+                    try:
+                        await edit_status(
+                            status_message,
+                            f"{label}：\n{display_url or url}\n{progress}",
+                        )
+                    except Exception:
+                        pass
+                await proc.wait()
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
                 except Exception:
                     pass
-            await proc.wait()
+                stderr_task.cancel()
+                raise
             stderr = await stderr_task
             if proc.returncode == 0:
                 files = [
-                    p for p in dest_dir.glob("media.*")
-                    if p.is_file()
-                    and p.stat().st_size > 0
-                    and p.suffix.lower()
+                    f for f in dest_dir.glob("media.*")
+                    if f.is_file()
+                    and f.stat().st_size > 0
+                    and f.suffix.lower()
                     not in MEDIA_IMAGE_SUFFIXES + (".part", ".ytdl")
                 ]
                 if files:
-                    return max(files, key=lambda p: p.stat().st_size)
+                    return max(files, key=lambda f: f.stat().st_size)
             last_error = stderr.decode("utf-8", errors="ignore").strip()
     raise RuntimeError("yt-dlp 下载失败：" + last_error[-300:])
 
@@ -3144,30 +3300,72 @@ def _entry_download_size(entry):
     return size
 
 
-def _pick_largest_entry_url(info, original_url):
-    """yt-dlp 提取结果有多个条目时，挑体积最大（次选时长最长）的条目 URL。
+def _largest_entry(info):
+    """yt-dlp 提取结果有多个条目时，挑体积最大（次选时长最长）的条目。
 
     广告条目通常又小又短、正片最大。单条目、或条目都没有大小信息时
     返回 None，调用方按原链接走老流程。
     """
     if not info or info.get("_type") != "playlist":
         return None
-    best_url = None
+    best_entry = None
     best_score = (0, 0)
     for entry in info.get("entries") or []:
         if not entry:
             continue
         score = (_entry_download_size(entry), entry.get("duration") or 0)
         if score > best_score:
-            entry_url = entry.get("url") or entry.get("webpage_url")
-            if entry_url and entry_url != original_url:
-                best_score = score
-                best_url = entry_url
-    return best_url
+            best_score = score
+            best_entry = entry
+    return best_entry
 
 
-async def fetch_webpage_largest_url(url):
-    """网页预检：提取器给出多个条目时返回最大条目的 URL，否则 None。"""
+def _pick_largest_entry_url(info, original_url):
+    entry = _largest_entry(info)
+    if not entry:
+        return None
+    entry_url = entry.get("url") or entry.get("webpage_url")
+    if entry_url and entry_url != original_url:
+        return entry_url
+    return None
+
+
+def _best_muxed_m3u8_format(info):
+    """挑音视频合一的最高画质 m3u8 格式，没有或会降画质时返回 None。
+
+    网页解析出的单流 m3u8 可以转交 N_m3u8DL-RE 下载；音视频分离
+    的格式要下两条再合并、且 yt-dlp 本就擅长，不转交。若存在比
+    合一流更高清的分离视频流，也不转交，免得为换下载器降画质。
+    """
+    muxed = []
+    best_video_height = 0
+    for fmt in info.get("formats") or []:
+        vcodec = fmt.get("vcodec")
+        acodec = fmt.get("acodec")
+        height = fmt.get("height") or 0
+        if vcodec != "none" and height:
+            best_video_height = max(best_video_height, height)
+        url = fmt.get("url") or ""
+        proto = (fmt.get("protocol") or "").lower()
+        is_hls = proto.startswith("m3u8") or _media_url_suffix(url) == ".m3u8"
+        if is_hls and url and vcodec != "none" and acodec != "none":
+            muxed.append(fmt)
+    if not muxed:
+        return None
+    best = max(muxed, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+    if (best.get("height") or 0) < best_video_height:
+        return None
+    return best
+
+
+async def fetch_webpage_stream(url):
+    """网页预检（一次 -J 提取）：决定这条网页链接实际下什么。
+
+    返回 {"url", "headers", "use_nre"} 或 None（None = 按原链接走
+    yt-dlp 老流程）。多条目时先挑最大条目（广告又小又短）；挑中
+    条目或单视频有音视频合一的 m3u8 时转交 N_m3u8DL-RE 下载，
+    yt-dlp 提取时带的请求头（Referer 等）一并传过去。
+    """
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -3191,7 +3389,20 @@ async def fetch_webpage_largest_url(url):
         info = json.loads(stdout.decode("utf-8", "ignore"))
     except Exception:
         return None
-    return _pick_largest_entry_url(info, url)
+    entry = _largest_entry(info)
+    target = entry if entry is not None else info
+    fmt = _best_muxed_m3u8_format(target)
+    if fmt:
+        return {
+            "url": fmt["url"],
+            "headers": fmt.get("http_headers") or target.get("http_headers"),
+            "use_nre": True,
+        }
+    if entry is not None:
+        entry_url = entry.get("url") or entry.get("webpage_url")
+        if entry_url and entry_url != url:
+            return {"url": entry_url, "headers": None, "use_nre": False}
+    return None
 
 
 async def fetch_webpage_title(url):
@@ -3232,13 +3443,19 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
             media_file = await download_image_url(url, job_dir)
         else:
             download_url = url
+            headers = None
+            force_nre = False
             if _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES:
-                # 网页链接：提取器给出多个条目时先挑最大的（广告又小又短）
-                largest_url = await fetch_webpage_largest_url(url)
-                if largest_url:
-                    download_url = largest_url
+                # 网页链接：预检挑最大条目（广告又小又短）；解析出
+                # 单流 m3u8 时转交 N_m3u8DL-RE 下载（失败回退 yt-dlp）
+                stream = await fetch_webpage_stream(url)
+                if stream:
+                    download_url = stream["url"]
+                    headers = stream.get("headers")
+                    force_nre = stream.get("use_nre", False)
             media_file = await download_stream_url(
-                download_url, job_dir, status_message=status_message
+                download_url, job_dir, status_message=status_message,
+                headers=headers, force_nre=force_nre, display_url=url,
             )
             if (
                 _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES
@@ -4668,6 +4885,10 @@ def check_external_tools():
     # yt-dlp 是以当前 Python 的模块方式调用的（-m yt_dlp），查模块而非命令
     if importlib.util.find_spec("yt_dlp") is None:
         logging.warning("外部命令缺失：yt-dlp 模块（影响：m3u8/mpd/单文件直链与网页下载）")
+    if _nre_binary() is None:
+        logging.warning(
+            "外部命令缺失：N_m3u8DL-RE（影响：m3u8 改走 yt-dlp，"
+            "缺 TARGETDURATION 的列表下不了；重跑安装脚本可补装）")
 
 
 # ============================================================
