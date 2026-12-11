@@ -2930,11 +2930,10 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
 # ============================================================
 # 媒体直链下载转发（m3u8 / mpd / 视频直链 / 图片直链）
 #
-# 收到媒体直链后：m3u8 用 ffmpeg 整体拉流（失败时逐分片拼接），mpd
-# 与视频文件直链用 yt-dlp 下载最高画质并合并为 mp4，图片直链直接
-# 下载，最后走 upload_media_group 发到目标频道（视频自动带封面图，
-# 超过 SPLIT_SIZE_MB 的视频自动切片）。链接后加 -n 名字可手动命名。
-# 本节与客户端无关，与 v1 原样一致。
+# 收到媒体直链后：m3u8/mpd/视频文件直链用 yt-dlp 下载并合并为
+# mp4，图片直链直接下载，最后走 upload_media_group 发到目标频道
+# （视频自动带封面图，超过 SPLIT_SIZE_MB 的视频自动切片）。
+# 链接后加 -n 名字可手动命名。本节与客户端无关。
 # ============================================================
 MEDIA_URL_RE = re.compile(
     r"https?://[^\s<>\"']+?\.(?:m3u8|mpd|mp4|webm|mkv|flv|mov|m4v|jpg|jpeg|png|webp)(?:\?[^\s<>\"']*)?",
@@ -2945,7 +2944,7 @@ MEDIA_FILE_SUFFIXES = (
     ".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".flv", ".mov", ".m4v",
 ) + MEDIA_IMAGE_SUFFIXES
 YTDLP_FORMATS = ("bv*+ba/best", "best")
-from urllib.parse import urljoin, unquote
+from urllib.parse import unquote
 
 
 def extract_media_urls(text):
@@ -3033,315 +3032,13 @@ async def download_image_url(url, dest_dir):
     return dest
 
 
-HLS_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
-
-
-async def _run_media_cmd(cmd):
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        return 127, f"命令不存在：{cmd[0]}"
-    _, stderr = await proc.communicate()
-    return proc.returncode, stderr.decode("utf-8", errors="ignore").strip()
-
-
-async def _fetch_playlist_text(url):
-    proc = await asyncio.create_subprocess_exec(
-        "curl", "-fsSL", "-A", HLS_UA, url,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(
-            "播放列表获取失败："
-            + stderr.decode("utf-8", errors="ignore").strip()[-200:]
-        )
-    return stdout.decode("utf-8", errors="ignore")
-
-
-def _parse_hls_playlist(text, base_url):
-    """解析 m3u8 文本，返回 (variants, segments, map_uri, total_seconds)。
-
-    variants 是 [(bandwidth, url)]（主播放列表才有）；segments 是媒体
-    播放列表的分片 URL（已按 base_url 补全）；map_uri 是 fMP4 的
-    EXT-X-MAP 初始化分片；total_seconds 是 EXTINF 标注的总时长。
-    """
-    variants = []
-    segments = []
-    map_uri = None
-    total = 0.0
-    pending_bandwidth = None
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("#EXT-X-STREAM-INF:"):
-            match = re.search(r"BANDWIDTH=(\d+)", line)
-            pending_bandwidth = int(match.group(1)) if match else 0
-            continue
-        if line.startswith("#EXT-X-MAP:"):
-            match = re.search(r'URI="([^"]+)"', line)
-            if match:
-                map_uri = urljoin(base_url, match.group(1))
-            continue
-        if line.startswith("#EXTINF:"):
-            try:
-                total += float(line.split(":", 1)[1].split(",", 1)[0])
-            except (ValueError, IndexError):
-                pass
-            continue
-        if line.startswith("#"):
-            continue
-        full_url = urljoin(base_url, line)
-        if pending_bandwidth is not None:
-            variants.append((pending_bandwidth, full_url))
-            pending_bandwidth = None
-        else:
-            segments.append(full_url)
-    return variants, segments, map_uri, total
-
-
-async def _ffmpeg_copy_to_mp4(source, dest, user_agent=False):
-    """ffmpeg -c copy 转封装为 mp4：先带 aac_adtstoasc 试，失败去掉再试。"""
-    dest = Path(dest)
-    for use_bsf in (True, False):
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-        if user_agent:
-            cmd += [
-                "-user_agent", HLS_UA,
-                "-reconnect", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
-            ]
-        cmd += ["-i", str(source), "-c", "copy"]
-        if use_bsf:
-            cmd += ["-bsf:a", "aac_adtstoasc"]
-        cmd += [str(dest)]
-        code, _err = await _run_media_cmd(cmd)
-        if code == 0 and dest.exists() and dest.stat().st_size > 0:
-            return True
-        dest.unlink(missing_ok=True)
-    return False
-
-
-def _hls_segment_keys(text, base_url, segment_count):
-    """逐分片扫描 EXT-X-KEY，返回与分片等长的密钥表。
-
-    每项为 None（不加密）或 (密钥 URL, IV 十六进制字符串)。
-    EXT-X-KEY 没写 IV 时，按 HLS 规范用媒体序列号+分片序号作 IV。
-    扫描结果与分片数对不上时整体返回全 None，宁可不解密也不错位。
-    """
-    keys = []
-    current = None
-    media_sequence = 0
-    seg_index = 0
-    pending_variant = False
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("#EXT-X-STREAM-INF:"):
-            pending_variant = True
-            continue
-        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
-            try:
-                media_sequence = int(line.split(":", 1)[1].split(",", 1)[0])
-            except (ValueError, IndexError):
-                pass
-            continue
-        if line.startswith("#EXT-X-KEY:"):
-            if "METHOD=NONE" in line:
-                current = None
-                continue
-            uri_match = re.search(r'URI="([^"]+)"', line)
-            if "METHOD=AES-128" not in line or not uri_match:
-                # SAMPLE-AES 等其它加密方式处理不了，标记为不可解密
-                current = ("unsupported", "")
-                continue
-            iv_match = re.search(r"IV=0x([0-9A-Fa-f]+)", line)
-            iv_hex = iv_match.group(1).lower().zfill(32) if iv_match else None
-            current = (urljoin(base_url, uri_match.group(1)), iv_hex)
-            continue
-        if line.startswith("#"):
-            continue
-        if pending_variant:
-            pending_variant = False
-            continue
-        if current is None:
-            keys.append(None)
-        elif current[0] == "unsupported":
-            keys.append(current)
-        else:
-            key_url, iv_hex = current
-            if iv_hex is None:
-                iv_hex = format(media_sequence + seg_index, "032x")
-            keys.append((key_url, iv_hex))
-        seg_index += 1
-    if len(keys) != segment_count:
-        return [None] * segment_count
-    return keys
-
-
-async def _download_hls_segments(media_url, text, dest_dir):
-    """逐分片下载 m3u8 并拼接为 media.mp4（ffmpeg 直拉失败时的回退）。"""
-    dest_dir = Path(dest_dir)
-    variants, segments, map_uri, _total = _parse_hls_playlist(text, media_url)
-    if variants:
-        media_url = max(variants, key=lambda item: item[0])[1]
-        text = await _fetch_playlist_text(media_url)
-        _v, segments, map_uri, _total = _parse_hls_playlist(text, media_url)
-    if not segments:
-        raise RuntimeError("播放列表里没有可下载的分片")
-
-    seg_dir = dest_dir / "segs"
-    seg_dir.mkdir(parents=True, exist_ok=True)
-    seg_keys = _hls_segment_keys(text, media_url, len(segments))
-    part_urls = ([map_uri] if map_uri else []) + segments
-    part_keys = ([None] if map_uri else []) + seg_keys
-    key_hex_cache = {}
-
-    async def fetch_key_hex(key_url):
-        if key_url in key_hex_cache:
-            return key_hex_cache[key_url]
-        key_path = seg_dir / f"key_{len(key_hex_cache)}.bin"
-        code, err = await _run_media_cmd([
-            "curl", "-fsSL", "--retry", "3", "--retry-all-errors",
-            "--retry-delay", "2", "-A", HLS_UA,
-            "-o", str(key_path), key_url,
-        ])
-        if code != 0 or not key_path.exists() or key_path.stat().st_size != 16:
-            raise RuntimeError(f"解密密钥下载失败：{err[-150:]}")
-        key_hex = key_path.read_bytes().hex()
-        key_hex_cache[key_url] = key_hex
-        return key_hex
-
-    part_files = []
-    for index, part_url in enumerate(part_urls):
-        part_path = seg_dir / f"part{index:05d}"
-        code, err = 1, ""
-        for attempt in range(4):
-            code, err = await _run_media_cmd([
-                "curl", "-fsSL", "--retry", "3", "--retry-all-errors",
-                "--retry-delay", "2", "-A", HLS_UA,
-                "-o", str(part_path), part_url,
-            ])
-            if code == 0 and part_path.exists() and part_path.stat().st_size > 0:
-                break
-            if attempt < 3:
-                await asyncio.sleep((2, 5, 10)[attempt])
-        if code != 0 or not part_path.exists() or part_path.stat().st_size == 0:
-            raise RuntimeError(
-                f"分片下载失败（第 {index + 1}/{len(part_urls)} 个）：{err[-150:]}"
-            )
-        key_info = part_keys[index]
-        if key_info is not None:
-            if key_info[0] == "unsupported":
-                raise RuntimeError("该视频用了不支持的加密方式（非 AES-128）")
-            key_hex = await fetch_key_hex(key_info[0])
-            dec_path = seg_dir / f"part{index:05d}.dec"
-            code, err = await _run_media_cmd([
-                "openssl", "enc", "-d", "-aes-128-cbc",
-                "-K", key_hex, "-iv", key_info[1],
-                "-in", str(part_path), "-out", str(dec_path),
-            ])
-            if code != 0 or not dec_path.exists() or dec_path.stat().st_size == 0:
-                if "命令不存在" in err:
-                    raise RuntimeError(
-                        "服务器缺少 openssl 命令，无法解密加密分片"
-                        "（请先 apt install -y openssl）"
-                    )
-                raise RuntimeError(
-                    f"分片解密失败（第 {index + 1}/{len(part_urls)} 个）：{err[-150:]}"
-                )
-            dec_path.replace(part_path)
-        part_files.append(part_path)
-
-    dest = dest_dir / "media.mp4"
-    with open(part_files[0], "rb") as fh:
-        head = fh.read(16)
-    if map_uri is None and head[4:8] == b"ftyp":
-        # 分片本身是完整 mp4 文件：用 concat 分离器无损拼接
-        list_path = seg_dir / "concat.txt"
-        list_path.write_text(
-            "".join(f"file '{path.resolve()}'\n" for path in part_files),
-            encoding="utf-8",
-        )
-        code, err = await _run_media_cmd([
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "concat", "-safe", "0", "-i", str(list_path),
-            "-c", "copy", str(dest),
-        ])
-        if code != 0 or not dest.exists() or dest.stat().st_size == 0:
-            raise RuntimeError("mp4 分片拼接失败：" + err[-200:])
-        return dest
-
-    # TS / fMP4 分片流：二进制顺序拼接后转封装
-    joined = seg_dir / "joined.bin"
-    with open(joined, "wb") as out:
-        for part_path in part_files:
-            with open(part_path, "rb") as fh:
-                shutil.copyfileobj(fh, out, 1024 * 1024)
-    if not await _ffmpeg_copy_to_mp4(joined, dest):
-        raise RuntimeError("分片拼接后转封装 mp4 失败")
-    return dest
-
-
-async def _download_m3u8(url, dest_dir):
-    """m3u8 下载：ffmpeg 按播放器方式整体拉流；失败或时长明显不足时
-    回退为逐分片下载拼接。"""
-    dest_dir = Path(dest_dir)
-    dest = dest_dir / "media.mp4"
-
-    text = ""
-    total = 0.0
-    try:
-        text = await _fetch_playlist_text(url)
-        variants, _s, _m, total = _parse_hls_playlist(text, url)
-        if variants:
-            variant_url = max(variants, key=lambda item: item[0])[1]
-            variant_text = await _fetch_playlist_text(variant_url)
-            _v, _s, _m, total = _parse_hls_playlist(variant_text, variant_url)
-    except Exception:
-        logging.warning("读取 m3u8 播放列表失败，直接尝试 ffmpeg 拉流：%s", url)
-
-    pulled = await _ffmpeg_copy_to_mp4(url, dest, user_agent=True)
-    if not pulled:
-        await asyncio.sleep(5)
-        pulled = await _ffmpeg_copy_to_mp4(url, dest, user_agent=True)
-    if pulled:
-        if total <= 0:
-            return dest
-        duration, _w, _h = await _get_video_metadata(dest)
-        if duration == 0 or duration >= total * 0.9:
-            return dest
-        logging.warning(
-            "ffmpeg 直拉时长不足（%.1f < %.1f），回退逐分片下载", duration, total
-        )
-        dest.unlink(missing_ok=True)
-
-    if not text:
-        text = await _fetch_playlist_text(url)
-    return await _download_hls_segments(url, text, dest_dir)
-
-
 async def download_stream_url(url, dest_dir):
     """流媒体/视频直链下载，返回文件路径。
 
-    m3u8 不走 yt-dlp：yt-dlp 对缺少 #EXT-X-TARGETDURATION 的播放列表
-    会把每个分片当作独立 format，-f best 只下其中一个（几百 MB 的视频
-    只下到几秒）。m3u8 改走 _download_m3u8；mpd 与单文件直链仍走 yt-dlp。
+    m3u8/mpd/单文件直链统一走 yt-dlp（2026-12-11 实测：加密 m3u8
+    yt-dlp 能正常识别为一条 HLS 流并下载，内部调 ffmpeg 拉流）。
     """
     dest_dir = Path(dest_dir)
-    if _media_url_suffix(url) == ".m3u8":
-        return await _download_m3u8(url, dest_dir)
     base_cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist",
@@ -4893,22 +4590,20 @@ async def register_bot_commands():
 def check_external_tools():
     """启动自检：媒体下载依赖的外部命令缺失时在日志里写明影响。
 
-    ffmpeg/ffprobe/curl 缺失会影响全部直链下载；openssl 仅在
-    AES-128 加密 m3u8 走逐分片回退时才用到；yt-dlp 仅 mpd 与
-    单文件直链用到。缺失不阻止机器人启动，只打警告。
+    ffmpeg/ffprobe/curl/yt-dlp 缺失会影响直链与网页下载。
+    缺失不阻止机器人启动，只打警告。
     """
     tools = {
-        "ffmpeg": "直链下载与视频切片",
+        "ffmpeg": "视频切片与 yt-dlp 拉流",
         "ffprobe": "读取视频时长/尺寸",
-        "curl": "直链与 HLS 分片下载",
-        "openssl": "AES-128 加密 m3u8 的分片解密",
+        "curl": "图片直链下载",
     }
     for name, usage in tools.items():
         if shutil.which(name) is None:
             logging.warning("外部命令缺失：%s（影响：%s）", name, usage)
     # yt-dlp 是以当前 Python 的模块方式调用的（-m yt_dlp），查模块而非命令
     if importlib.util.find_spec("yt_dlp") is None:
-        logging.warning("外部命令缺失：yt-dlp 模块（影响：mpd 与单文件直链下载）")
+        logging.warning("外部命令缺失：yt-dlp 模块（影响：m3u8/mpd/单文件直链与网页下载）")
 
 
 # ============================================================
