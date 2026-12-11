@@ -2009,11 +2009,16 @@ async def download_message(
         return await ensure_video_extension_ffprobe(message, output_path)
 
     state = {"downloaded": 0, "total": total_size or 0}
+    samples = []
 
     def _progress(downloaded, total):
         state["downloaded"] = downloaded
         if total:
             state["total"] = total
+        now = time.monotonic()
+        samples.append((now, downloaded))
+        while samples and now - samples[0][0] > 5:
+            samples.pop(0)
 
     started = time.monotonic()
     stop_watcher = asyncio.Event()
@@ -2027,8 +2032,11 @@ async def download_message(
             total = state["total"]
             if not total:
                 continue
-            elapsed = max(time.monotonic() - started, 0.001)
-            speed = downloaded / elapsed
+            if len(samples) >= 2 and samples[-1][0] > samples[0][0]:
+                speed = ((samples[-1][1] - samples[0][1])
+                         / (samples[-1][0] - samples[0][0]))
+            else:
+                speed = downloaded / max(time.monotonic() - started, 0.001)
             percent = max(0.0, min(100.0, downloaded * 100 / total))
             remaining = max(total - downloaded, 0)
             eta = remaining / speed if speed > 0 else 0
