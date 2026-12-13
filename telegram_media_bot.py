@@ -1456,6 +1456,11 @@ async def get_album_messages(peer, linked_message, source_client=None):
     members.sort(key=msg_id)
 
     logging.info(
+        "Album probe detail: %s",
+        [(msg_id(m), msg_grouped_id(m), msg_kind(m))
+         for m in messages if m],
+    )
+    logging.info(
         "Album found: grouped_id=%s members=%s ids=%s",
         gid,
         len(members),
@@ -2319,12 +2324,41 @@ async def upload_media_group(
                 sent_messages = res.get("messages") or []
                 stop = bot_td.track_uploads(sent_messages, _on_progress)
                 try:
-                    waited = []
-                    for m in sent_messages:
-                        waited.append(await bot_td.wait_message_sent(m))
-                    return waited
+                    # 逐个收集结果：整组可能部分成功、部分失败
+                    # （Group send failed），成功的不能重发，
+                    # 只把失败的单独补发，避免残缺组+重复组。
+                    results = await asyncio.gather(
+                        *(bot_td.wait_message_sent(m)
+                          for m in sent_messages),
+                        return_exceptions=True)
                 finally:
                     stop()
+                waited = []
+                failed_indexes = []
+                for i, r in enumerate(results):
+                    if isinstance(r, Exception):
+                        failed_indexes.append(i)
+                        logging.warning(
+                            "Album item FAILED: file=%s error=%s",
+                            chunk_files[i] if i < len(chunk_files) else i,
+                            r)
+                    else:
+                        waited.append(r)
+                if failed_indexes and len(failed_indexes) < len(results):
+                    for i in failed_indexes:
+                        sent_one = await td_flood_retry(
+                            lambda c=contents[i]: bot_td.send_content(
+                                target_chat_id, c,
+                                reply_to_message_id=reply_to,
+                                progress_cb=_on_progress),
+                            attempts=3,
+                            what="上传",
+                        )
+                        waited.append(sent_one)
+                    return waited
+                if failed_indexes:
+                    raise results[failed_indexes[0]]
+                return waited
 
             watcher = (asyncio.ensure_future(_upload_watch())
                        if status_message else None)

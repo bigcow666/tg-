@@ -94,6 +94,16 @@ class TdError(Exception):
         return int(m.group(1)) if m else None
 
 
+
+def _raise_if_send_failed(msg):
+    state = msg.get("sending_state") or {}
+    if state.get("@type") == "messageSendingStateFailed":
+        err = state.get("error") or {}
+        raise TdError({
+            "code": err.get("code") or 400,
+            "message": err.get("message") or "message send failed",
+        })
+
 class TdClient:
     """一个 Telegram 账号的 TDLib 客户端。
 
@@ -591,6 +601,7 @@ class TdClient:
 
     async def _await_send_result(self, res, timeout=7200):
         """等一条已发出（pending）消息的发送结果，返回最终 message。"""
+        _raise_if_send_failed(res)
         state = (res.get("sending_state") or {}).get("@type")
         if state != "messageSendingStatePending":
             return res
@@ -722,6 +733,7 @@ class TdClient:
                 "message_id": to_td_message_id(reply_to_message_id),
             }
         res = await self.call(obj)
+        _raise_if_send_failed(res)
         state = (res.get("sending_state") or {}).get("@type")
         if state != "messageSendingStatePending":
             return res
@@ -753,6 +765,7 @@ class TdClient:
         与 _send_and_wait 共用同一套等待者/结果缓存机制，供
         sendMessageAlbum 等批量发送在拿到消息列表后逐个确认结果。
         """
+        _raise_if_send_failed(msg)
         state = (msg.get("sending_state") or {}).get("@type")
         if state != "messageSendingStatePending":
             return msg
