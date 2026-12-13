@@ -2344,18 +2344,52 @@ async def upload_media_group(
                             r)
                     else:
                         waited.append(r)
+                # 整组失败里只要有 FloodWait，优先抛它：
+                # td_flood_retry 会等够秒数后整组重发，而不是降级单发。
+                flood_errors = [
+                    results[i] for i in failed_indexes
+                    if isinstance(results[i], TdError)
+                    and results[i].is_flood
+                ]
+                if flood_errors and not waited:
+                    raise flood_errors[0]
                 if failed_indexes and len(failed_indexes) < len(results):
-                    for i in failed_indexes:
-                        sent_one = await td_flood_retry(
-                            lambda c=contents[i]: bot_td.send_content(
-                                target_chat_id, c,
-                                reply_to_message_id=reply_to,
-                                progress_cb=_on_progress),
-                            attempts=3,
-                            what="上传",
-                        )
-                        waited.append(sent_one)
-                    return waited
+                    # 部分成功：单独补发拼不回媒体组。先删掉已进
+                    # 频道的残缺组，再整组重发，保持媒体组形态。
+                    # 删除前校验：只删本批成功消息、且属于目标频道，
+                    # 数量必须小于本批总数，任一不符就不删、改补发。
+                    delete_ids = [
+                        msg_id(m) for m in waited
+                        if int(m.get("chat_id") or 0) == int(target_chat_id)
+                        and msg_id(m) > 0
+                    ]
+                    try:
+                        if not delete_ids or len(delete_ids) != len(waited) \
+                                or len(delete_ids) >= len(contents):
+                            raise RuntimeError(
+                                f"删除校验不通过: ids={delete_ids}")
+                        await bot_td.delete_messages(
+                            target_chat_id, delete_ids)
+                        logging.warning(
+                            "Album partial: 已删残缺组 ids=%s，整组重发",
+                            delete_ids)
+                    except Exception:
+                        logging.exception(
+                            "Album partial: 删除残缺组失败，改为补发")
+                        for i in failed_indexes:
+                            sent_one = await td_flood_retry(
+                                lambda c=contents[i]: bot_td.send_content(
+                                    target_chat_id, c,
+                                    reply_to_message_id=reply_to,
+                                    progress_cb=_on_progress),
+                                attempts=3,
+                                what="上传",
+                            )
+                            waited.append(sent_one)
+                        return waited
+                    if flood_errors:
+                        raise flood_errors[0]
+                    raise results[failed_indexes[0]]
                 if failed_indexes:
                     raise results[failed_indexes[0]]
                 return waited
@@ -2363,8 +2397,20 @@ async def upload_media_group(
             watcher = (asyncio.ensure_future(_upload_watch())
                        if status_message else None)
             try:
-                chunk_sent = await td_flood_retry(
-                    _send_chunk, attempts=3, what="上传")
+                chunk_sent = None
+                for attempt in range(1, 4):
+                    try:
+                        chunk_sent = await _send_chunk()
+                        break
+                    except TdError as e:
+                        if attempt >= 3:
+                            raise
+                        wait = ((e.flood_seconds() or 5) + 1
+                                if e.is_flood else 5)
+                        logging.warning(
+                            "Album send retry %s/3: 等待 %s 秒 (%s)",
+                            attempt, wait, e)
+                        await asyncio.sleep(wait)
                 if chunk_sent and first_sent_id is None:
                     first_sent_id = msg_id(chunk_sent[0])
             except Exception as album_error:
