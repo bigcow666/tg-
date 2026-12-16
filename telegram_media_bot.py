@@ -2670,7 +2670,7 @@ def clear_range_state():
 
 
 async def safe_forward_batch(src_peer, msg_ids, dst_peer, top_msg_id=None):
-    """个人号原生批量转发一批消息。
+    """个人号批量复制转发一批消息，不带原发送者引用。
 
     FloodWait 时直接抛 RangeFloodError，由主流程停任务、保存进度并
     报告，不自动等待重试，避免限流升级；其他异常整批放弃并返回 None。
@@ -2683,6 +2683,7 @@ async def safe_forward_batch(src_peer, msg_ids, dst_peer, top_msg_id=None):
             dst_peer,
             src_peer,
             list(msg_ids),
+            send_copy=True,
             message_thread_id=top_msg_id,
         )
     except TdError as e:
@@ -4242,7 +4243,8 @@ async def range_handler(event):
 
     if len(tokens) == 1:
         # 单个链接也转：是媒体组时自动展开整组——把结束点扩到
-        # 组内最大 ID、起始点改成最小 ID，下面按区间流程照常转发。
+        # 组内最大 ID、起始点改成最小 ID；普通单条则终点就是它自己。
+        # 下面按区间流程照常转发。
         single_msg = await get_linked_message(
             src_peer, start_id, source_client=user_td)
         if single_msg is not None and msg_grouped_id(single_msg):
@@ -4252,6 +4254,8 @@ async def range_handler(event):
             if member_ids:
                 tokens = [tokens[0], str(max(member_ids))]
                 start_id = min(member_ids)
+        if len(tokens) == 1:
+            tokens.append(str(start_id))
 
     end_token = tokens[1].strip().lower()
     if end_token in ("end", "all", "latest"):
