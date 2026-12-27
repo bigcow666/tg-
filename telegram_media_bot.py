@@ -627,6 +627,120 @@ def _write_manifest(task_dir, data):
     tmp.replace(path)
 
 
+# ============================================================
+# 图片扩展名（2026-12-28：jpg 有时上传成无扩展名文件）
+# 只有视频有补扩展名逻辑、图片没有：TG 照片本身无文件名，落盘
+# media_{id}_msg{id} 无后缀；document 型图片原名无后缀同样落盘
+# 无后缀。上传分类一旦不靠来源类型（kinds 丢失/纯后缀分类），
+# 就误判成无扩展名 document。修法三层：命名按来源补后缀、
+# 上传无后缀嗅探文件头、老缓存命中时改名并同步 manifest。
+# ============================================================
+_IMAGE_MIME_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def _image_ext_from_mime(mime):
+    if not isinstance(mime, str):
+        return None
+    return _IMAGE_MIME_EXT.get(mime.strip().lower().split(";")[0].strip())
+
+
+def sniff_image_extension(path):
+    """读文件头魔数判图片类型，返回 .jpg/.png/.webp/.gif 或 None。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return None
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    return None
+
+
+def ensure_image_extension(path, ext=None):
+    """无后缀/.bin 的图片文件补上扩展名并改名，返回新路径。
+
+    ext 给定（来源类型/mime 已知）优先用它；没给就嗅探文件头。
+    判不出图片或已有正常后缀时原样返回，绝不乱改名。
+    目标名已被占用时不覆盖：同大小视为同一文件直接用它，
+    不同大小另起 _1/_2 名。
+    """
+    path = Path(path)
+    if path.suffix.lower() not in ("", ".bin"):
+        return path
+    ext = ext or sniff_image_extension(path)
+    if not ext or not path.is_file():
+        return path
+    new_path = path.with_suffix(ext)
+    if new_path == path:
+        return path
+    try:
+        if new_path.exists():
+            if new_path.stat().st_size == path.stat().st_size:
+                return new_path
+            for n in range(1, 100):
+                cand = path.with_name(f"{path.stem}_{n}{ext}")
+                if not cand.exists():
+                    new_path = cand
+                    break
+            else:
+                return path
+        path.rename(new_path)
+    except OSError:
+        logging.exception("补图片扩展名改名失败: %s", path)
+        return path
+    return new_path
+
+
+def _migrate_cached_image_extensions(task_dir, data, files):
+    """老缓存无后缀图片改名，并同步 manifest 的 output_files/kinds。
+
+    只在上传时改名会让 manifest 指向不存在的文件，重试命中旧
+    缓存仍是无扩展名；这里命中校验通过后就地迁移并落盘清单。
+    kinds 缺失/未知时按嗅探结果补 photo（gif 补 animation）；
+    kinds 已是 document 的保留 document，只补后缀不转类型。
+    """
+    rel_files = data.get("output_files") or []
+    kinds = data.get("kinds")
+    changed = False
+    result = []
+    root = Path(task_dir).resolve()
+    for index, path in enumerate(files):
+        new_path = ensure_image_extension(path)
+        if new_path != path:
+            changed = True
+            if index < len(rel_files):
+                rel_files[index] = str(
+                    new_path.resolve().relative_to(root))
+            if isinstance(kinds, list) and index < len(kinds) \
+                    and kinds[index] in (None, "", "unknown"):
+                kinds[index] = (
+                    "animation" if new_path.suffix.lower() == ".gif"
+                    else "photo")
+        result.append(new_path)
+    if changed:
+        data["output_files"] = rel_files
+        if isinstance(kinds, list):
+            data["kinds"] = kinds
+        try:
+            _write_manifest(task_dir, data)
+        except Exception:
+            logging.exception("老缓存图片改名后写 manifest 失败: %s",
+                              task_dir)
+    return result
+
+
 def _manifest_matches(data, peer, message_id):
     if not data or not data.get("ready"):
         return False
@@ -666,7 +780,7 @@ def _valid_cached_files(task_dir, data):
             return []
         result.append(path)
 
-    return result
+    return _migrate_cached_image_extensions(task_dir, data, result)
 
 
 def find_cached_task(peer, message_id):
@@ -1690,6 +1804,23 @@ def is_telegram_video(message):
     return False
 
 
+def msg_image_extension(message):
+    """来源是图片时应补的扩展名；不是图片返回 None。
+
+    照片（message.photo）本身无文件名，TG 照片是 JPEG，补 .jpg；
+    document 型图片按 mime 补（jpeg/png/webp/gif），上传仍按
+    document 发，只补后缀不转类型。
+    """
+    if getattr(message, "photo", None):
+        return ".jpg"
+    media_file = getattr(message, "file", None)
+    ext = _image_ext_from_mime(getattr(media_file, "mime_type", None))
+    if ext:
+        return ext
+    document = getattr(message, "document", None)
+    return _image_ext_from_mime(getattr(document, "mime_type", None))
+
+
 def ensure_video_extension(message, path):
     """Telegram 判定为视频但下载结果没有扩展名时，只补 .mp4。"""
     path = Path(path)
@@ -2375,10 +2506,25 @@ async def download_message_parallel(
     name_path = Path(raw_name)
     if is_telegram_video(message) and name_path.suffix.lower() in ("", ".bin"):
         name_path = name_path.with_suffix(".mp4")
+    else:
+        image_ext = msg_image_extension(message)
+        if image_ext and name_path.suffix.lower() in ("", ".bin"):
+            name_path = name_path.with_suffix(image_ext)
 
     message_id = getattr(message, "id", index)
     output_name = f"{name_path.stem}_msg{message_id}{name_path.suffix}"
     output_path = task_dir / output_name
+
+    # 老版本落盘的无后缀图片：同任务重试时改名命中，不重复下载。
+    if msg_image_extension(message) and not output_path.is_file():
+        for legacy in (task_dir / f"{name_path.stem}_msg{message_id}",
+                       task_dir / f"{name_path.stem}_msg{message_id}.bin"):
+            if legacy.is_file():
+                try:
+                    legacy.rename(output_path)
+                except OSError:
+                    pass
+                break
 
     if total_size and output_path.is_file() and output_path.stat().st_size == total_size:
         if status_message:
@@ -2390,7 +2536,10 @@ async def download_message_parallel(
             except Exception:
                 pass
         await asyncio.sleep(0.5)
-        return await ensure_video_extension_ffprobe(message, output_path)
+        return await ensure_video_extension_ffprobe(
+            message,
+            ensure_image_extension(
+                output_path, msg_image_extension(message)))
     # ========================================================
 
     # 优先用 TDLib（官方库）下载；不可用/失败时回退下面的 Telethon 路径。
@@ -2402,7 +2551,10 @@ async def download_message_parallel(
     if td_path is not None:
         return await ensure_video_extension_ffprobe(
             message,
-            ensure_video_extension(message, td_path)
+            ensure_video_extension(
+                message,
+                ensure_image_extension(
+                    td_path, msg_image_extension(message)))
         )
 
     if not total_size or total_size < DOWNLOAD_PARALLEL_THRESHOLD_MB * 1024 * 1024:
@@ -2448,7 +2600,10 @@ async def download_message_parallel(
         )
         return await ensure_video_extension_ffprobe(
             message,
-            ensure_video_extension(message, path)
+            ensure_video_extension(
+                message,
+                ensure_image_extension(
+                    path, msg_image_extension(message)))
         ) if path else None
 
     chunk_size = DOWNLOAD_CHUNK_SIZE
@@ -2842,7 +2997,10 @@ async def download_message_parallel(
 
         output_path = await ensure_video_extension_ffprobe(
             message,
-            ensure_video_extension(message, output_path)
+            ensure_video_extension(
+                message,
+                ensure_image_extension(
+                    output_path, msg_image_extension(message)))
         )
         return output_path
 
@@ -3468,6 +3626,11 @@ async def upload_media_group(
     ready_media = []
 
     for index, file_path in enumerate(files, 1):
+        # 无后缀/.bin 先嗅探文件头补扩展名再上传：纯后缀分类认不出
+        # 图片时不再发成无扩展名 document（gif 补名后走 document
+        # 分支带 image/gif，见下方 else 的 mime 判定）。
+        file_path = ensure_image_extension(file_path)
+        files[index - 1] = file_path
         # 1. 物理分块上传，获取临时句柄
         handle = await upload_file_with_retry(
             file_path,
@@ -3532,11 +3695,18 @@ async def upload_media_group(
                 logging.info("Album media debug: file=%s handle=%s result=%s document=%s fm=%s", path.name, type(handle).__name__, type(uploaded_result).__name__, type(getattr(uploaded_result, "document", None)).__name__, type(fm).__name__)
 
             else:
+                _img_mime = {
+                    ".gif": "image/gif",
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".png": "image/png",
+                    ".webp": "image/webp",
+                }.get(suffix, "application/octet-stream")
                 uploaded = types.InputMediaUploadedDocument(
                     file=handle,
-                    mime_type="application/octet-stream",
+                    mime_type=_img_mime,
                     attributes=[types.DocumentAttributeFilename(file_name=path.name)],
-                    force_file=True,
+                    force_file=(_img_mime == "application/octet-stream"),
                 )
                 uploaded_result = await client(functions.messages.UploadMediaRequest(peer=entity, media=uploaded))
                 fm = utils.get_input_media(uploaded_result.document)
