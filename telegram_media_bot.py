@@ -703,6 +703,42 @@ def ensure_image_extension(path, ext=None):
     return new_path
 
 
+def _gif_dimensions(path):
+    """读 GIF 头逻辑屏幕宽高（小端 uint16），判不出返回 None。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(10)
+    except OSError:
+        return None
+    if len(head) < 10 or not head.startswith((b"GIF87a", b"GIF89a")):
+        return None
+    width = int.from_bytes(head[6:8], "little")
+    height = int.from_bytes(head[8:10], "little")
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def _build_document_attributes(path, types_module):
+    """document 上传属性：.gif 带 Animated 成为真 animation 可播放。
+
+    只带 image/gif mime 发出去是普通 document，客户端不自动播放；
+    必须加 DocumentAttributeAnimated。宽高能读到时一并带
+    DocumentAttributeImageSize，客户端不用等下载完才定尺寸。
+    非 gif 保持原样只有文件名属性，不误标动图。
+    """
+    path = Path(path)
+    attributes = [
+        types_module.DocumentAttributeFilename(file_name=path.name)]
+    if path.suffix.lower() == ".gif":
+        attributes.append(types_module.DocumentAttributeAnimated())
+        dimensions = _gif_dimensions(path)
+        if dimensions:
+            attributes.append(types_module.DocumentAttributeImageSize(
+                w=dimensions[0], h=dimensions[1]))
+    return attributes
+
+
 def _migrate_cached_image_extensions(task_dir, data, files):
     """老缓存无后缀图片改名，并同步 manifest 的 output_files/kinds。
 
@@ -3627,8 +3663,8 @@ async def upload_media_group(
 
     for index, file_path in enumerate(files, 1):
         # 无后缀/.bin 先嗅探文件头补扩展名再上传：纯后缀分类认不出
-        # 图片时不再发成无扩展名 document（gif 补名后走 document
-        # 分支带 image/gif，见下方 else 的 mime 判定）。
+        # 图片时不再发成无扩展名 document（gif 补名后走下方 else，
+        # 带 image/gif + DocumentAttributeAnimated 真 animation）。
         file_path = ensure_image_extension(file_path)
         files[index - 1] = file_path
         # 1. 物理分块上传，获取临时句柄
@@ -3705,7 +3741,9 @@ async def upload_media_group(
                 uploaded = types.InputMediaUploadedDocument(
                     file=handle,
                     mime_type=_img_mime,
-                    attributes=[types.DocumentAttributeFilename(file_name=path.name)],
+                    # .gif 在此带 DocumentAttributeAnimated，成为
+                    # 可自动播放的真 animation，不是普通文件。
+                    attributes=_build_document_attributes(path, types),
                     force_file=(_img_mime == "application/octet-stream"),
                 )
                 uploaded_result = await client(functions.messages.UploadMediaRequest(peer=entity, media=uploaded))

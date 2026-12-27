@@ -4,7 +4,9 @@
   1. 照片无名 -> 补 .jpg；
   2. document 型 image/* 无后缀名 -> 按 mime 补 .jpg/.png/.webp/.gif；
   3. kinds 丢失（长度不符整组置 None 后）上传嗅探文件头 -> 按照片发；
-  4. 老缓存无后缀命中 -> 改名 + manifest output_files/kinds 同步。
+  4. 老缓存无后缀命中 -> 改名 + manifest output_files/kinds 同步；
+  5. .gif 上传带 DocumentAttributeAnimated 真 animation 可播放，
+     非 gif 不误标（仅现行 tg-bot 树，v2 走 TDLib animation）。
 运行：python3 test_image_extension_stub.py
 """
 import ast
@@ -25,7 +27,8 @@ WANTED = {
     "ensure_image_extension", "_migrate_cached_image_extensions",
     "_manifest_path", "_read_manifest", "_write_manifest",
     "_valid_cached_files", "msg_image_extension",
-    "_build_upload_content",
+    "_build_upload_content", "_gif_dimensions",
+    "_build_document_attributes",
 }
 tree = ast.parse(SRC)
 nodes = []
@@ -157,6 +160,49 @@ async def main():
         assert [f.name for f in files2] == ["IMG_5_msg5.png"], files2
         assert ns["_read_manifest"](task2)["kinds"] == ["document"]
         print("例4 通过：老缓存改名并同步 manifest")
+
+        # 例5：.gif 带 Animated 真 animation，非 gif 不误标
+        if not IS_V2:
+            class _Attr:
+                def __init__(self, **kw):
+                    self.kw = kw
+
+            fake_types = SimpleNamespace(
+                DocumentAttributeFilename=type(
+                    "DocumentAttributeFilename", (_Attr,), {}),
+                DocumentAttributeAnimated=type(
+                    "DocumentAttributeAnimated", (_Attr,), {}),
+                DocumentAttributeImageSize=type(
+                    "DocumentAttributeImageSize", (_Attr,), {}))
+            gif = td / "anim_msg11.gif"
+            # GIF89a + 宽 320 + 高 240（小端 uint16）
+            gif.write_bytes(b"GIF89a\x40\x01\xf0\x00" + b"\x00" * 32)
+            assert ns["_gif_dimensions"](gif) == (320, 240)
+            attrs = ns["_build_document_attributes"](gif, fake_types)
+            assert [type(a).__name__ for a in attrs] == [
+                "DocumentAttributeFilename",
+                "DocumentAttributeAnimated",
+                "DocumentAttributeImageSize"], attrs
+            assert attrs[0].kw == {"file_name": "anim_msg11.gif"}
+            assert attrs[2].kw == {"w": 320, "h": 240}
+            # 头损坏读不出宽高：仍标 Animated，只是不带尺寸
+            bad = td / "bad_msg12.gif"
+            bad.write_bytes(GIF)
+            assert ns["_gif_dimensions"](bad) is None
+            attrs = ns["_build_document_attributes"](bad, fake_types)
+            assert [type(a).__name__ for a in attrs] == [
+                "DocumentAttributeFilename",
+                "DocumentAttributeAnimated"], attrs
+            # 非 gif 不误标动图
+            for name in ("doc_msg13.pdf", "pic_msg14.jpg"):
+                attrs = ns["_build_document_attributes"](
+                    td / name, fake_types)
+                assert [type(a).__name__ for a in attrs] == [
+                    "DocumentAttributeFilename"], (name, attrs)
+            # 上传分支确实接上 helper 且 gif mime/force_file 不变
+            assert "_build_document_attributes(path, types)" in SRC
+            assert '".gif": "image/gif"' in SRC
+            print("例5 通过：gif 带 Animated 真 animation 可播放")
 
     print("ALL PASS", "v2" if IS_V2 else "tg-bot")
 
