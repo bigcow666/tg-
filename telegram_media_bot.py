@@ -2145,6 +2145,39 @@ def _tdlib_status_text():
     return f"机器人号{bot_text} / 个人号{user_text}"
 
 
+# TDLib 下载卡死检测：零进展 2 分钟、或 60 秒窗口平均低于 50 KB/s
+# （字节还在 trickle 涨也算卡死，2026-12-28 真机 1.1 KB/s 堵队列），
+# 就取消并重连该文件，最多重启 3 次；仍不行抛错回退 Telethon 下载。
+# 300 KB/s 这类慢但正常的速度不触发。旧 v2 的卡死检测在 td_client.py，
+# 现行主程序不 import 它，等于没生效，这次直接接进现行下载路径。
+TD_STALL_ZERO_SECONDS = 120
+TD_STALL_SLOW_WINDOW = 60
+TD_STALL_SLOW_BPS = 50 * 1024
+TD_STALL_MAX_RESTARTS = 3
+TD_DOWNLOAD_DEADLINE = 3600
+
+
+def _td_stall_reason(samples, now, last_progress_at):
+    """samples=[(时刻, 已下载字节)]。返回 'stalled'/'slow'/None。"""
+    if now - last_progress_at >= TD_STALL_ZERO_SECONDS:
+        return "stalled"
+    old = None
+    for t, size in samples:
+        if t <= now - TD_STALL_SLOW_WINDOW:
+            old = (t, size)
+        else:
+            break
+    if old is None or not samples:
+        return None
+    window = now - old[0]
+    if window < TD_STALL_SLOW_WINDOW:
+        return None
+    gained = samples[-1][1] - old[1]
+    if 0 < gained < TD_STALL_SLOW_BPS * window:
+        return "slow"
+    return None
+
+
 class TdLibEngine:
     """一个账号的 TDLib 下载实例：后台线程收更新，asyncio 侧发请求。"""
 
@@ -2364,15 +2397,88 @@ class TdLibEngine:
             file_id, _size = found
             done_fut = self._loop.create_future()
             self._file_done[file_id] = done_fut
-            if progress_cb is not None:
-                self._file_progress[file_id] = progress_cb
+            progress = {"size": None, "at": time.monotonic(),
+                        "samples": []}
+
+            def _cb(downloaded, total):
+                now = time.monotonic()
+                if progress["size"] is None:
+                    # 首个回调可能是续传的已有字节，只作基线不算速度
+                    progress["size"] = downloaded
+                    progress["at"] = now
+                    progress["samples"] = [(now, downloaded)]
+                elif downloaded > progress["size"]:
+                    progress["size"] = downloaded
+                    progress["at"] = now
+                    progress["samples"].append((now, downloaded))
+                    while (len(progress["samples"]) > 2
+                           and progress["samples"][1][0]
+                           <= now - TD_STALL_SLOW_WINDOW):
+                        progress["samples"].pop(0)
+                if progress_cb is not None:
+                    progress_cb(downloaded, total)
+
+            self._file_progress[file_id] = _cb
             try:
-                await self.call(
-                    {"@type": "downloadFile", "file_id": file_id,
-                     "priority": 32, "offset": 0, "limit": 0,
-                     "synchronous": False},
-                    timeout=30)
-                file_obj = await done_fut
+                deadline = time.monotonic() + TD_DOWNLOAD_DEADLINE
+                restarts = 0
+                while True:
+                    await self.call(
+                        {"@type": "downloadFile", "file_id": file_id,
+                         "priority": 32, "offset": 0, "limit": 0,
+                         "synchronous": False},
+                        timeout=30)
+                    progress["at"] = time.monotonic()
+                    if progress["samples"]:
+                        progress["samples"] = [
+                            (time.monotonic(), progress["size"] or 0)]
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError(
+                                f"TDLib download timed out: "
+                                f"file_id={file_id}")
+                        try:
+                            file_obj = await asyncio.wait_for(
+                                asyncio.shield(done_fut),
+                                timeout=min(5, remaining))
+                            break
+                        except asyncio.TimeoutError:
+                            if done_fut.done():
+                                file_obj = done_fut.result()
+                                break
+                            reason = _td_stall_reason(
+                                progress["samples"], time.monotonic(),
+                                progress["at"])
+                            if reason is None:
+                                continue
+                            if restarts >= TD_STALL_MAX_RESTARTS:
+                                raise asyncio.TimeoutError(
+                                    f"TDLib download {reason} at "
+                                    f"{progress['size']} bytes: "
+                                    f"file_id={file_id}")
+                            restarts += 1
+                            logging.warning(
+                                "TDLib download %s at %s bytes, "
+                                "restarting (%s/%s): file_id=%s",
+                                reason, progress["size"], restarts,
+                                TD_STALL_MAX_RESTARTS, file_id)
+                            try:
+                                await self.call(
+                                    {"@type": "cancelDownloadFile",
+                                     "file_id": file_id,
+                                     "only_if_pending": False},
+                                    timeout=30)
+                            except Exception:
+                                pass
+                            break
+                    else:
+                        continue
+                    if done_fut.done():
+                        break
+                    # 卡死重启：已下部分留在 TDLib 文件目录，重新
+                    # downloadFile 续传，不从零下。
+                    continue
             finally:
                 self._file_done.pop(file_id, None)
                 self._file_progress.pop(file_id, None)
@@ -2421,11 +2527,16 @@ async def download_via_tdlib(message, source_client, output_path,
 
     total_size = getattr(getattr(message, "file", None), "size", None) or 0
     state = {"downloaded": 0, "total": total_size}
+    samples = []
 
     def _progress(downloaded, total):
         state["downloaded"] = downloaded
         if total:
             state["total"] = total
+        now = time.monotonic()
+        samples.append((now, downloaded))
+        while len(samples) > 2 and samples[1][0] <= now - 5:
+            samples.pop(0)
 
     identity = "👤个人号" if source_client is user_client else "🤖Bot"
     started = time.monotonic()
@@ -2440,8 +2551,11 @@ async def download_via_tdlib(message, source_client, output_path,
             total = state["total"]
             if not total:
                 continue
-            elapsed = max(time.monotonic() - started, 0.001)
-            speed = downloaded / elapsed
+            if len(samples) >= 2 and samples[-1][0] > samples[0][0]:
+                speed = ((samples[-1][1] - samples[0][1])
+                         / (samples[-1][0] - samples[0][0]))
+            else:
+                speed = 0
             percent = max(0.0, min(100.0, downloaded * 100 / total))
             remaining = max(total - downloaded, 0)
             eta = remaining / speed if speed > 0 else 0

@@ -501,14 +501,22 @@ class TdClient:
         total = file_obj.get("size") or 0
         done = asyncio.get_running_loop().create_future()
         state = {"path": None}
-        progress = {"size": 0, "at": time.monotonic()}
+        progress = {"size": 0, "at": time.monotonic(), "samples": []}
 
         def _cb(f):
             local = f.get("local") or {}
             downloaded = local.get("downloaded_size") or 0
             if downloaded > progress["size"]:
+                if not progress["samples"]:
+                    progress["samples"] = [(time.monotonic(), downloaded)]
                 progress["size"] = downloaded
                 progress["at"] = time.monotonic()
+                progress["samples"].append(
+                    (progress["at"], downloaded))
+                while (len(progress["samples"]) > 2
+                       and progress["samples"][1][0]
+                       <= progress["at"] - 60):
+                    progress["samples"].pop(0)
             if progress_cb is not None:
                 try:
                     progress_cb(downloaded, f.get("size") or total)
@@ -544,7 +552,8 @@ class TdClient:
             path = await _start()
             if path:
                 return Path(path)
-            # 卡住检测：进度 2 分钟不涨就取消并重新下载该文件，
+            # 卡住检测：进度 2 分钟不涨、或 60 秒平均低于 50 KB/s
+            # （trickle 慢涨也算卡死）就取消并重新下载该文件，
             # 最多重启 3 次；总时长上限仍为 1 小时。
             deadline = time.monotonic() + 3600
             restarts = 0
@@ -561,7 +570,18 @@ class TdClient:
                 except asyncio.TimeoutError:
                     if done.done():
                         return Path(state["path"])
-                    if time.monotonic() - progress["at"] < 120:
+                    now = time.monotonic()
+                    slow = False
+                    old_sample = None
+                    for t, size in progress["samples"]:
+                        if t <= now - 60:
+                            old_sample = (t, size)
+                        else:
+                            break
+                    if old_sample and progress["samples"]:
+                        gained = progress["samples"][-1][1] - old_sample[1]
+                        slow = 0 < gained < 50 * 1024 * (now - old_sample[0])
+                    if now - progress["at"] < 120 and not slow:
                         continue
                     if restarts >= 3:
                         raise asyncio.TimeoutError(
@@ -581,6 +601,8 @@ class TdClient:
                     except Exception:
                         pass
                     progress["at"] = time.monotonic()
+                    progress["samples"] = [
+                        (progress["at"], progress["size"])]
                     path = await _start()
                     if path:
                         return Path(path)
