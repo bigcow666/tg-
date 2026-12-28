@@ -1,3 +1,18 @@
+# -*- coding: utf-8 -*-
+"""Telegram 媒体转存机器人 v2（全量 TDLib 版）。
+
+两个号全部走 TDLib（官方库）：
+  - 机器人号：BOT_TOKEN 自动登录，负责收命令、发消息、上传；
+  - 个人号：装机时运行一次 td_login.py 登录，负责评论区读取、
+    机器人读不到的源帖兜底、/range 原生转发。
+个人号未登录时机器人降级为仅机器人号模式（状态消息里显示未登录），
+不崩溃、不循环重启。
+
+行为与 v1（Telethon 版）保持一致：命令、-c/-n/-r 参数、评论区规则、
+持久化队列、缓存、/failed 存档、/range 限速参数均按 v1 原样移植。
+消息对象统一使用 TDLib 的 JSON dict；消息 ID 对外用 Telegram 通用
+编号（TDLib id >> 20），td_client 内部自动换算。
+"""
 import asyncio
 import importlib.util
 import fcntl
@@ -7,7 +22,6 @@ import logging
 import os
 import re
 import shutil
-import secrets
 import subprocess
 import sys
 import threading
@@ -17,15 +31,15 @@ from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 
-from telethon import TelegramClient, events, functions, types, utils
-from telethon.sessions import MemorySession
-# >>> 修改开始：支持 NEO 风格的 StringSession 用户授权
-from telethon.sessions import StringSession
-# <<< 修改结束
-from telethon.errors import FloodWaitError
-from telethon.errors import AuthKeyDuplicatedError
-from telethon.errors.rpcerrorlist import FileReferenceExpiredError
-from telethon.errors.rpcerrorlist import MsgIdInvalidError
+from td_client import (
+    TdClient,
+    TdError,
+    content_caption,
+    content_kind,
+    extract_file,
+    from_td_message_id,
+    make_file_content,
+)
 
 # ============================================================
 # 配置
@@ -33,11 +47,6 @@ from telethon.errors.rpcerrorlist import MsgIdInvalidError
 API_ID = 12345678
 API_HASH = "PUT_YOUR_API_HASH_HERE"
 BOT_TOKEN = "PUT_YOUR_BOT_TOKEN_HERE"
-
-# >>> 修改开始：普通用户登录为可选项，默认关闭
-ENABLE_USER_LOGIN = False
-USER_SESSION_STRING = ""
-# <<< 修改结束
 
 # 只允许这些 Telegram User ID 使用
 ALLOWED_USERS = {
@@ -53,47 +62,23 @@ MAX_CACHE_GB = 30
 # 视频超过这个大小就按关键帧切分；不重新编码
 SPLIT_SIZE_MB = 1900
 
-# Album 诊断模式：
-# False = 正常运行
-# True = Album 发送失败后，逐个单独发送测试
+# Album 发送失败后的处理：
+# True = Album 发送失败后，逐个单独发送测试（诊断回退）
 ALBUM_DIAGNOSTIC_MODE = True
 
 # Telegram 媒体组最多 10 个媒体。
-# 为了避免 GetHistoryRequest，这里只用“精确消息 ID 查询”探测同组成员。
+# 为了避免拉取历史消息，这里只用“精确消息 ID 查询”探测同组成员。
 # 取链接消息前后各 30 个 ID，共 61 个精确 ID。
 GROUP_PROBE_RADIUS = 30
 
 # 同时运行的转存任务数量；超过这个数量的任务进入 FIFO 队列
 MAX_CONCURRENT_TASKS = 1
 
-# 单个大文件的 Telegram 分块下载设置
-# 单文件 Telegram 分块下载：动态并发
-DOWNLOAD_CONNECTIONS_MIN = 1
-DOWNLOAD_CONNECTIONS_MAX = 4
-DOWNLOAD_CONNECTIONS_STEP = 1
-DOWNLOAD_CHUNK_SIZE = 512 * 1024  # 512 KiB
-# 每个并发连接在一个探测批次里负责约 32 MiB。
-# 批次完成后根据实际速度决定下一批使用多少连接。
-DOWNLOAD_RANGE_PER_CONNECTION = 32 * 1024 * 1024
-DOWNLOAD_PARALLEL_THRESHOLD_MB = 100
-DOWNLOAD_SPEED_UP_RATIO = 1.05
-DOWNLOAD_SPEED_DOWN_RATIO = 0.85
-
-# 单个大文件 Telegram 上传：并行分块上传
-# 大文件使用 Telegram upload.saveBigFilePart，默认 4 路并发。
-UPLOAD_CONNECTIONS = 4
-UPLOAD_PART_SIZE = 512 * 1024  # 512 KiB
-UPLOAD_PARALLEL_THRESHOLD_MB = 10
-UPLOAD_PART_RETRIES = 3
-# 上传动态并发：每一批完成后测速，决定下一批路数
-UPLOAD_CONNECTIONS_MIN = 4
-UPLOAD_CONNECTIONS_MAX = 16
-UPLOAD_CONNECTIONS_STEP = 4
-UPLOAD_RANGE_PER_CONNECTION = 32 * 1024 * 1024  # 每路每批约 32 MiB
-UPLOAD_SPEED_UP_RATIO = 1.05
-UPLOAD_SPEED_DOWN_RATIO = 0.85
-
-# >>> 修改开始：独立配置文件（与代码分离，放在代码目录之外，更新代码不覆盖）
+# 独立配置文件（与代码分离，放在代码目录之外，更新代码不覆盖）。
+# v2 配置键：API_ID / API_HASH / BOT_TOKEN / ALLOWED_USERS /
+# DEFAULT_TARGET_CHAT_ID / MAX_CACHE_GB。
+# v1 的 ENABLE_USER_LOGIN / USER_SESSION_STRING 已取消（个人号改走
+# TDLib 登录），配置文件里即使还留着也会被忽略。
 _CONFIG_CANDIDATES = (
     [Path(os.environ["TG_BOT_CONFIG"])] if os.environ.get("TG_BOT_CONFIG") else []
 ) + [Path("/etc/tg-media-bot/config.json")]
@@ -104,8 +89,6 @@ for _config_path in _CONFIG_CANDIDATES:
             "API_ID",
             "API_HASH",
             "BOT_TOKEN",
-            "ENABLE_USER_LOGIN",
-            "USER_SESSION_STRING",
             "DEFAULT_TARGET_CHAT_ID",
             "MAX_CACHE_GB",
         ):
@@ -116,7 +99,6 @@ for _config_path in _CONFIG_CANDIDATES:
         del _bot_config
         break
 del _config_path, _CONFIG_CANDIDATES
-# <<< 修改结束
 
 BASE_DIR = Path(__file__).parent.resolve()
 CACHE_DIR = BASE_DIR / "cache"
@@ -124,6 +106,7 @@ CONFIG_FILE = BASE_DIR / "bot_users.json"
 LOG_FILE = BASE_DIR / "bot.log"
 LOCK_FILE = BASE_DIR / "bot.lock"
 USER_LOCK_FILE = BASE_DIR / "user_session.lock"
+TDLIB_ROOT = BASE_DIR / "tdlib"
 
 # 缓存复用策略：
 # 新任务建立时优先寻找同一源消息的完整缓存；未被连续 3 个新任务使用的缓存删除。
@@ -173,20 +156,17 @@ def acquire_single_instance():
         logging.error("已有一个 telegram_media_bot.py 正在运行。")
         raise SystemExit(1)
 
-    lock_handle.write(str(__import__("os").getpid()))
+    lock_handle.write(str(os.getpid()))
     lock_handle.flush()
 
-# >>> 修改开始：个人号单实例锁与重复占用标记
+# 个人号单实例锁与重复占用标记：同一台机器只允许一个进程使用个人号
+# TDLib 数据库（TDLib 数据库本身也是单进程打开），抢不到锁就降级。
 user_lock_handle = None
 USER_SESSION_LOCKED = False
 
 
 def acquire_user_session_lock():
-    """个人号会话专用锁：同一台机器只允许一个进程连接个人号。
-
-    抢到锁返回 True；已被其他进程占用时返回 False，调用方不得再连接
-    个人号（同一会话被两处同时使用会被 Telegram 作废）。
-    """
+    """个人号专用锁：抢到返回 True；已被占用返回 False（降级运行）。"""
     global user_lock_handle
 
     user_lock_handle = open(USER_LOCK_FILE, "w", encoding="utf-8")
@@ -204,32 +184,188 @@ def acquire_user_session_lock():
     user_lock_handle.write(str(os.getpid()))
     user_lock_handle.flush()
     return True
-# <<< 修改结束
 
 # ============================================================
-# Telegram
+# TDLib 双客户端
 # ============================================================
-client = TelegramClient(
-    MemorySession(),
-    API_ID,
-    API_HASH,
-)
-
-# >>> 修改开始：仅启用时创建普通用户客户端；机器人 client 保持不变
-user_client = None
-if ENABLE_USER_LOGIN and USER_SESSION_STRING.strip():
-    user_client = TelegramClient(
-        StringSession(USER_SESSION_STRING.strip()),
-        API_ID,
-        API_HASH,
-    )
+bot_td: TdClient | None = None
+user_td: TdClient | None = None
 
 
-def get_source_client():
-    """默认永远使用机器人 client 作为基础读取端。"""
-    return client
+def user_available():
+    """个人号 TDLib 是否可用（已登录且就绪）。"""
+    return user_td is not None and user_td.available
 
-# <<< 修改结束
+
+def _td_user_has_login():
+    """个人号 TDLib 是否已登录过：登录后数据库目录里会出现 td.binlog 等文件，
+    只剩空的 files 子目录说明还没用 td_login.py 登录过。"""
+    try:
+        return any(p.name != "files" for p in (TDLIB_ROOT / "user").iterdir())
+    except OSError:
+        return False
+
+
+def _tdlib_status_text():
+    """TDLib 状态（总状态消息里显示用）。"""
+    bot_text = "✅" if bot_td is not None and bot_td.available else "⏳未就绪"
+    if USER_SESSION_LOCKED:
+        user_text = "未启用"
+    elif user_td is None or not _td_user_has_login():
+        user_text = "⚠️未登录"
+    elif user_td.available:
+        user_text = "✅"
+    else:
+        user_text = "⏳未就绪"
+    return f"机器人号{bot_text} / 个人号{user_text}"
+
+
+async def td_flood_retry(coro_factory, attempts=3, what=""):
+    """普通发送/下载遇到 FloodWait 时按 Telegram 要求等待后重试。
+
+    /range 转发不走这里（它要求 FloodWait 立即停，见 safe_forward_batch）。
+    """
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return await coro_factory()
+        except TdError as e:
+            last = e
+            if not e.is_flood or attempt >= attempts:
+                raise
+            wait = (e.flood_seconds() or 5) + 1
+            logging.warning(
+                "FloodWait（%s）：等待 %s 秒后重试 %s/%s",
+                what, wait, attempt, attempts,
+            )
+            await asyncio.sleep(wait)
+    raise last  # pragma: no cover
+
+# ============================================================
+# 消息包装（替代 Telethon 的 Message / Event 对象）
+# ============================================================
+class BotMessage:
+    """机器人发出的一条消息（状态消息、回复消息）的轻量包装。"""
+
+    def __init__(self, chat_id, message_id):
+        self.chat_id = int(chat_id)
+        self.id = int(message_id)
+
+    async def edit(self, text, link_preview=False):
+        return await bot_td.edit_text(
+            self.chat_id, self.id, text,
+            disable_preview=not link_preview,
+        )
+
+    async def reply(self, text, link_preview=False):
+        sent = await bot_td.send_text(
+            self.chat_id, text,
+            reply_to_message_id=self.id,
+            disable_preview=not link_preview,
+        )
+        return BotMessage(self.chat_id, from_td_message_id(sent.get("id", 0)))
+
+
+class Event:
+    """收到的一条用户消息（命令或链接），字段与 v1 的 Telethon event 对齐。"""
+
+    def __init__(self, message, raw_text):
+        self.message = message
+        self.raw_text = raw_text
+        self.chat_id = int(message.get("chat_id") or 0)
+        self.id = from_td_message_id(message.get("id") or 0)
+        sender = message.get("sender_id") or {}
+        self.sender_id = int(sender.get("user_id") or 0)
+        self.pattern_match = None
+
+    async def reply(self, text, link_preview=False):
+        sent = await bot_td.send_text(
+            self.chat_id, text,
+            reply_to_message_id=self.id,
+            disable_preview=not link_preview,
+        )
+        return BotMessage(self.chat_id, from_td_message_id(sent.get("id", 0)))
+
+
+def msg_id(message):
+    return from_td_message_id(message.get("id") or 0)
+
+
+def msg_kind(message):
+    return content_kind(message)
+
+
+def msg_has_media(message):
+    return extract_file(message) is not None
+
+
+def msg_grouped_id(message):
+    """消息的媒体组 ID；没有组（单条发布）时返回 None。
+
+    注意：TDLib 的 JSON 接口把 int64 字段返回成字符串，无组消息的
+    media_album_id 是字符串 "0"——必须先转 int 再判 0，否则 "0" 是
+    真值、会被当成组 ID，把周围无组媒体全扫成一组（2026-12-10
+    真机定性：一链接误扫 33~61 条）。
+    """
+    try:
+        gid = int(message.get("media_album_id") or 0)
+    except (TypeError, ValueError):
+        return None
+    return gid or None
+
+
+def msg_caption(message):
+    return content_caption(message)
+
+
+def msg_file_info(message):
+    """返回 (文件名, 大小)；取不到文件名返回 (None, size)。"""
+    content = message.get("content") or {}
+    t = content.get("@type")
+    name = None
+    if t == "messageDocument":
+        name = (content.get("document") or {}).get("file_name")
+    elif t == "messageVideo":
+        name = (content.get("video") or {}).get("file_name")
+    elif t == "messageAudio":
+        name = (content.get("audio") or {}).get("file_name")
+    elif t == "messageAnimation":
+        name = (content.get("animation") or {}).get("file_name")
+    f = extract_file(message)
+    size = int((f or {}).get("size") or 0)
+    return name, size
+
+
+def msg_is_video(message):
+    if msg_kind(message) == "video":
+        return True
+    content = message.get("content") or {}
+    if content.get("@type") == "messageDocument":
+        mime = (content.get("document") or {}).get("mime_type") or ""
+        return mime.lower().startswith("video/")
+    return False
+
+
+def msg_image_extension(message):
+    """来源是图片时应补的扩展名；不是图片返回 None。
+
+    照片（messagePhoto）本身无文件名，TG 照片是 JPEG，补 .jpg；
+    document 型图片按 mime 补（jpeg/png/webp/gif），上传仍按
+    document 发，只补后缀不转类型。
+    """
+    if msg_kind(message) == "photo":
+        return ".jpg"
+    content = message.get("content") or {}
+    if content.get("@type") == "messageDocument":
+        return _image_ext_from_mime(
+            (content.get("document") or {}).get("mime_type"))
+    return None
+
+
+def msg_reply_count(message):
+    info = message.get("interaction_info") or {}
+    reply_info = info.get("reply_info") or {}
+    return int(reply_info.get("reply_count") or 0)
 
 # ============================================================
 # 用户配置
@@ -703,42 +839,6 @@ def ensure_image_extension(path, ext=None):
     return new_path
 
 
-def _gif_dimensions(path):
-    """读 GIF 头逻辑屏幕宽高（小端 uint16），判不出返回 None。"""
-    try:
-        with open(path, "rb") as fh:
-            head = fh.read(10)
-    except OSError:
-        return None
-    if len(head) < 10 or not head.startswith((b"GIF87a", b"GIF89a")):
-        return None
-    width = int.from_bytes(head[6:8], "little")
-    height = int.from_bytes(head[8:10], "little")
-    if width <= 0 or height <= 0:
-        return None
-    return width, height
-
-
-def _build_document_attributes(path, types_module):
-    """document 上传属性：.gif 带 Animated 成为真 animation 可播放。
-
-    只带 image/gif mime 发出去是普通 document，客户端不自动播放；
-    必须加 DocumentAttributeAnimated。宽高能读到时一并带
-    DocumentAttributeImageSize，客户端不用等下载完才定尺寸。
-    非 gif 保持原样只有文件名属性，不误标动图。
-    """
-    path = Path(path)
-    attributes = [
-        types_module.DocumentAttributeFilename(file_name=path.name)]
-    if path.suffix.lower() == ".gif":
-        attributes.append(types_module.DocumentAttributeAnimated())
-        dimensions = _gif_dimensions(path)
-        if dimensions:
-            attributes.append(types_module.DocumentAttributeImageSize(
-                w=dimensions[0], h=dimensions[1]))
-    return attributes
-
-
 def _migrate_cached_image_extensions(task_dir, data, files):
     """老缓存无后缀图片改名，并同步 manifest 的 output_files/kinds。
 
@@ -940,12 +1040,10 @@ def ensure_cache_room(exclude=None):
 # ============================================================
 # Telegram 链接
 # ============================================================
-# >>> 修改开始：匹配时保留 ?comment=... 查询参数
 TG_LINK_RE = re.compile(
     r"(?:https?://)?t\.me/(?:c/)?([^/\s?]+)/(\d+)(?:\?[^\s]*)?",
     re.IGNORECASE,
 )
-# <<< 修改结束
 
 
 def parse_message_link(text):
@@ -974,211 +1072,155 @@ def parse_message_link(text):
     return peer, message_id
 
 
-# >>> 修改开始：提取评论消息 ID
-
 def parse_comment_id(link):
     match = re.search(r"[?&]comment=(\d+)", link, re.IGNORECASE)
     return int(match.group(1)) if match else None
 
-# <<< 修改结束
+# ============================================================
+# 会话解析与消息读取（TDLib）
+#
+# peer 可以是数字 chat_id 或用户名（字符串）。TDLib 只认数字
+# chat_id，用户名先用 searchPublicChat 解析；数字 ID 先 ensure_chat
+# 让 TDLib 把会话载入本地状态，避免 Chat not found。
+# 解析结果按 (客户端, peer) 缓存，避免每条消息都重复查。
+# ============================================================
+_peer_cache = {}
 
-# ============================================================
-# 关键：只查询指定消息 ID
-#
-# 不使用：
-#   get_messages(... limit=...)
-#   iter_messages(...)
-#   min_id/max_id history scan
-#
-# 因此不会再触发之前的 GetHistoryRequest。
-# ============================================================
-# >>> 修改开始：来源消息可选择机器人客户端或普通用户客户端
+
+async def resolve_chat_id(td, peer):
+    """把 peer（用户名或数字 ID）解析成 TDLib 数字 chat_id。"""
+    if isinstance(peer, int):
+        key = (id(td), peer)
+        if key not in _peer_cache:
+            await td.ensure_chat(peer)
+            _peer_cache[key] = peer
+        return peer
+    text = str(peer).strip()
+    if text.lstrip("-").isdigit():
+        # 数字字符串是 chat_id 不是用户名：TDLib 的消息对象里 chat_id
+        # 就是字符串形状，误走用户名解析会直接失败（隐患，2026-12-10 审计）
+        return await resolve_chat_id(td, int(text))
+    key = (id(td), text)
+    if key in _peer_cache:
+        return _peer_cache[key]
+    chat = await td.ensure_chat(0, username=text.lstrip("@"))
+    chat_id = int(chat.get("id"))
+    _peer_cache[key] = chat_id
+    return chat_id
+
+
 async def get_linked_message(peer, message_id, source_client=None):
-    source_client = source_client or get_source_client()
-    message = await source_client.get_messages(
-        peer,
-        ids=message_id,
-    )
-
-    if isinstance(message, list):
-        return message[0] if message else None
-
-    return message
+    """只查询指定消息 ID（不拉历史），返回 TDLib message dict 或 None。"""
+    td = source_client or bot_td
+    try:
+        chat_id = await resolve_chat_id(td, peer)
+        return await td.get_message(chat_id, message_id)
+    except Exception:
+        return None
 
 
 async def get_comment_message(channel_peer, post_id, comment_id):
-    """通过普通用户账号查找频道帖子关联的讨论群，再读取指定评论。"""
-    if not ENABLE_USER_LOGIN or user_client is None:
-        raise RuntimeError("评论链接需要先启用普通用户登录。")
+    """通过个人号定位频道帖子的讨论群，再读取指定评论。
 
-    discussion = await user_client(
-        functions.messages.GetDiscussionMessageRequest(
-            peer=channel_peer,
-            msg_id=post_id,
-        )
-    )
+    返回 (discussion_chat_id, message)；找不到返回 (None, None)。
+    """
+    if not user_available():
+        raise RuntimeError("评论链接需要先完成个人号登录（td_login.py）。")
 
-    source_entity = await user_client.get_entity(channel_peer)
-    source_peer_id = utils.get_peer_id(source_entity)
-
-    candidates = []
-    for chat in getattr(discussion, "chats", []) or []:
-        if not isinstance(chat, (types.Channel, types.Chat)):
-            continue
-        try:
-            chat_peer_id = utils.get_peer_id(chat)
-        except Exception:
-            continue
-        if chat_peer_id != source_peer_id:
-            candidates.append(chat)
-
-    # 优先选择关联的超级群组；没有 megagroup 标记时使用第一个非来源群组。
-    discussion_chat = next(
-        (
-            chat for chat in candidates
-            if isinstance(chat, types.Channel)
-            and getattr(chat, "megagroup", False)
-        ),
-        candidates[0] if candidates else None,
-    )
-
-    if discussion_chat is None:
+    discussion_chat_id, _anchor_id = await resolve_discussion_peer(
+        channel_peer, post_id)
+    if not discussion_chat_id:
         return None, None
-
-    discussion_peer = utils.get_peer_id(discussion_chat)
-    comment_message = await get_linked_message(
-        discussion_peer,
-        comment_id,
-        source_client=user_client,
-    )
-    return discussion_peer, comment_message
+    message = await get_linked_message(
+        discussion_chat_id, comment_id, source_client=user_td)
+    return discussion_chat_id, message
 
 
-# >>> 修改开始：频道帖子自动转存评论区全部媒体
+async def resolve_discussion_peer(channel_peer, post_id, td=None):
+    """解析频道帖子关联的讨论群。
 
-async def _discussion_via_album(channel_peer, post_id):
-    """链接指向媒体组里的单张时，逐个成员 ID 慢慢重试查讨论群。
+    返回 (discussion_chat_id, anchor_id)：
+    anchor 是帖子评论线程的根 ID（通用编号，位于讨论群会话内），
+    评论都挂在它下面。找不到讨论群时返回 (None, None)；
+    个人号无权访问时抛 TdError，由调用方报告原因。
 
-    评论线程只挂在媒体组的某一张上，用组里其他单张的 ID 查
-    GetDiscussionMessage 会报 MsgIdInvalidError（带 ?single 的
-    链接就是这种）。展开整组后逐个 ID 试，每次重试前停 2 秒，
-    命中即返回讨论结果；原帖不是媒体组或全部成员都失败时返回 None。
+    评论线程挂在媒体组的第一条上：链接指向组内任意一条时，先把
+    帖子载入个人号会话，再逐个尝试同组成员，直到拿到线程为止
+    （2026-12-10 真机：组内成员直接取线程回 "Message has no thread"）。
+    """
+    td = td or user_td
+    channel_chat_id = await resolve_chat_id(td, channel_peer)
+
+    message = None
+    try:
+        message = await td.get_message(channel_chat_id, post_id)
+    except Exception:
+        message = None
+
+    candidate_ids = [post_id]
+    if message is not None and msg_grouped_id(message):
+        try:
+            siblings = await get_album_messages(
+                channel_peer, message, source_client=td)
+            for m in siblings:
+                mid = msg_id(m)
+                if mid not in candidate_ids:
+                    candidate_ids.append(mid)
+        except Exception:
+            logging.exception("Probe album for comment thread failed")
+    candidate_ids.sort()
+
+    last_error = None
+    for candidate_id in candidate_ids:
+        try:
+            thread = await td.get_message_thread(
+                channel_chat_id, candidate_id)
+        except TdError as e:
+            last_error = e
+            continue
+        discussion_chat_id = thread.get("chat_id")
+        thread_root_td = thread.get("message_thread_id")
+        if discussion_chat_id and thread_root_td:
+            return int(discussion_chat_id), from_td_message_id(thread_root_td)
+    if last_error is not None:
+        raise last_error
+    return None, None
+
+
+def _comment_thread_error_text(e):
+    """评论线程读取失败的用户文案：区分“没有线程”与“访问不了”，
+    不再一律猜成个人号未加入讨论群。"""
+    if "has no thread" in str(e):
+        return ("💬 评论区未处理：这条帖子没有可读的评论线程"
+                "（可能还没有评论，或评论未开启）。")
+    return ("💬 评论区读取失败：个人号无法访问该频道的讨论群"
+            "（可能个人号未加入讨论群）。\n"
+            f"原因：{type(e).__name__}: {e}")
+
+
+async def _resolve_target_thread(target, main_post_id):
+    """目标侧分层定位：目标是带讨论群的频道时，找新主贴的评论锚点。
+
+    返回 (discussion_chat_id, anchor_id)；目标是群组、频道无讨论群
+    或定位失败时返回 None，调用方按平铺发到目标本身。
     """
     try:
-        message = await user_client.get_messages(channel_peer, ids=post_id)
+        is_channel = await _is_broadcast_channel(target)
     except Exception:
+        is_channel = None
+    if is_channel is not True:
         return None
-    if not message or not getattr(message, "grouped_id", None):
-        return None
-    try:
-        members = await get_album_messages(
-            channel_peer,
-            message,
-            source_client=user_client,
-        )
-    except Exception:
-        return None
-    for member in sorted(members, key=lambda m: m.id):
-        if member.id == post_id:
+    for td in (bot_td, user_td):
+        if td is None:
             continue
-        # 逐个成员试，但每次重试前停 2 秒，把请求摊开，不连着打。
-        await asyncio.sleep(2)
         try:
-            return await user_client(
-                functions.messages.GetDiscussionMessageRequest(
-                    peer=channel_peer,
-                    msg_id=member.id,
-                )
-            )
-        except MsgIdInvalidError:
-            continue
+            discussion_peer, anchor_id = await resolve_discussion_peer(
+                target, main_post_id, td=td)
         except Exception:
-            return None
+            continue
+        if discussion_peer and anchor_id:
+            return discussion_peer, anchor_id
     return None
-
-
-async def resolve_discussion_peer(channel_peer, post_id):
-    """用个人号解析频道帖子关联的讨论群。
-
-    返回 (discussion_peer, anchor_message_id)：
-    anchor 是帖子在讨论群里的镜像消息 ID，评论都是对它的回复。
-    找不到讨论群时返回 (None, None)；个人号无权访问时 Telethon 会抛错，
-    由调用方把失败原因告知用户。
-    """
-    try:
-        discussion = await user_client(
-            functions.messages.GetDiscussionMessageRequest(
-                peer=channel_peer,
-                msg_id=post_id,
-            )
-        )
-    except MsgIdInvalidError:
-        discussion = await _discussion_via_album(channel_peer, post_id)
-        if discussion is None:
-            raise
-
-    source_entity = await user_client.get_entity(channel_peer)
-    source_peer_id = utils.get_peer_id(source_entity)
-
-    candidates = []
-    for chat in getattr(discussion, "chats", []) or []:
-        if not isinstance(chat, (types.Channel, types.Chat)):
-            continue
-        try:
-            chat_peer_id = utils.get_peer_id(chat)
-        except Exception:
-            continue
-        if chat_peer_id != source_peer_id:
-            candidates.append(chat)
-
-    # 优先选择关联的超级群组；没有 megagroup 标记时使用第一个非来源群组。
-    discussion_chat = next(
-        (
-            chat for chat in candidates
-            if isinstance(chat, types.Channel)
-            and getattr(chat, "megagroup", False)
-        ),
-        candidates[0] if candidates else None,
-    )
-
-    if discussion_chat is None:
-        return None, None
-
-    discussion_peer = utils.get_peer_id(discussion_chat)
-
-    # 评论挂在镜像的第一条上：帖子是媒体组时 discussion.messages
-    # 里是整组镜像，必须取最小 ID，用别的 ID 读评论会报
-    # MsgIdInvalidError（GetRepliesRequest）。
-    anchor_msg = None
-    for msg in getattr(discussion, "messages", []) or []:
-        try:
-            if utils.get_peer_id(msg) == discussion_peer:
-                if anchor_msg is None or msg.id < anchor_msg.id:
-                    anchor_msg = msg
-        except Exception:
-            continue
-    if anchor_msg is None:
-        messages = getattr(discussion, "messages", []) or []
-        if messages:
-            anchor_msg = min(messages, key=lambda m: m.id)
-
-    anchor_id = None
-    if anchor_msg is not None:
-        anchor_id = anchor_msg.id
-        if getattr(anchor_msg, "grouped_id", None):
-            # 返回的镜像可能只是组里的一部分，展开整组再归一到最小 ID。
-            try:
-                members = await get_album_messages(
-                    discussion_peer,
-                    anchor_msg,
-                    source_client=user_client,
-                )
-                if members:
-                    anchor_id = min(m.id for m in members)
-            except Exception:
-                pass
-
-    return discussion_peer, anchor_id
 
 
 def post_link_label(peer, post_id):
@@ -1191,8 +1233,59 @@ def post_link_label(peer, post_id):
     return f"{peer}/{post_id}"
 
 
-async def transfer_channel_comments(channel_peer, post_id, target, status_message=None):
-    """把频道帖子评论区（关联讨论群）里的全部媒体转存到目标频道。
+async def fetch_thread_media(discussion_chat_id, anchor_id, td):
+    """读取评论线程里的全部一级评论消息（含媒体与纯文本），按 ID 正序。
+
+    线程历史里包含线程根消息本身（讨论群里的镜像帖），按 ID 排除。
+    """
+    messages = []
+    from_id = 0
+    while True:
+        batch = await td.get_thread_history(
+            discussion_chat_id, anchor_id, limit=100, from_message_id=from_id)
+        if not batch:
+            break
+        new_items = []
+        for m in batch:
+            if m is None:
+                continue
+            mid = msg_id(m)
+            if mid == anchor_id:
+                continue
+            new_items.append(m)
+        if not new_items:
+            break
+        messages.extend(new_items)
+        oldest = min(msg_id(m) for m in new_items)
+        if len(batch) < 100 or oldest <= 1:
+            break
+        from_id = oldest
+    messages.sort(key=msg_id)
+    return messages
+
+
+def group_albums(messages):
+    """把按 ID 排序的消息按 media_album_id 分组：相册成员连续成一组，
+    单条自成一组。返回 [ [msg, ...], ... ]。"""
+    units = []
+    current = []
+    current_gid = None
+    for m in messages:
+        gid = msg_grouped_id(m)
+        if gid and gid == current_gid and current:
+            current.append(m)
+            continue
+        if current:
+            units.append(current)
+        current = [m]
+        current_gid = gid
+    if current:
+        units.append(current)
+    return units
+
+
+async def transfer_channel_comments(channel_peer, post_id, target, status_message=None, main_post_id=None):
+    """把频道帖子评论区（关联讨论群）里的全部媒体转存到目标。
 
     只统计帖子下的一级评论；评论本身是媒体组时整组转存。
     评论区不可读或部分失败时，通过回复状态消息把原因发给用户。
@@ -1215,7 +1308,7 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         )
         return 0, 0
 
-    if not ENABLE_USER_LOGIN or user_client is None:
+    if not user_available():
         await report(
             "💬 评论区未处理：未启用个人号登录，无法读取评论区媒体。"
             "帖子本身已按原流程转存。"
@@ -1228,11 +1321,7 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
             post_id,
         )
     except Exception as e:
-        await report(
-            "💬 评论区读取失败：个人号无法访问该频道的讨论群"
-            "（可能个人号未加入讨论群）。\n"
-            f"原因：{type(e).__name__}: {e}"
-        )
+        await report(_comment_thread_error_text(e))
         return 0, 0
 
     if discussion_peer is None or anchor_id is None:
@@ -1243,14 +1332,9 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         return 0, 0
 
     # 收集评论区里带媒体的一级评论消息。
-    media_messages = []
     try:
-        async for msg in user_client.iter_messages(
-            discussion_peer,
-            reply_to=anchor_id,
-        ):
-            if msg and msg.media:
-                media_messages.append(msg)
+        thread_messages = await fetch_thread_media(
+            discussion_peer, anchor_id, user_td)
     except Exception as e:
         await report(
             "💬 评论区读取失败：无法读取讨论群消息"
@@ -1259,43 +1343,33 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         )
         return 0, 0
 
+    media_messages = [m for m in thread_messages if msg_has_media(m)]
     if not media_messages:
         return 0, 0
 
-    media_messages.sort(key=lambda m: m.id)
-
-    # 展开媒体组并按消息 ID 去重。
-    albums = []
-    seen_ids = set()
-    for msg in media_messages:
-        if msg.id in seen_ids:
-            continue
-        members = await get_album_messages(
-            discussion_peer,
-            msg,
-            source_client=user_client,
-        )
-        member_ids = {m.id for m in members if m}
-        if not member_ids:
-            continue
-        seen_ids |= member_ids
-        albums.append(members)
+    # 展开媒体组并按消息 ID 去重（线程列表本身已按 ID 排序、成员连续）。
+    albums = group_albums(media_messages)
 
     if not albums:
         return 0, 0
 
+    # 评论落点按目标类型分层：目标是群组→平铺进群组；目标是频道且
+    # 有讨论群→发到讨论群、挂在新主贴下面；频道无讨论群→平铺进频道。
+    dest_peer = target
+    dest_reply_to = None
+    if main_post_id:
+        layered = await _resolve_target_thread(target, main_post_id)
+        if layered and layered[0]:
+            dest_peer, dest_reply_to = layered
+
     sent = 0
     failures = []
     for members in albums:
-        first_id = min(m.id for m in members)
-        caption = next(
-            (
-                getattr(m, "message", None)
-                for m in members
-                if getattr(m, "message", None)
-            ),
+        first_id = min(msg_id(m) for m in members)
+        caption = clean_caption(next(
+            (msg_caption(m) for m in members if msg_caption(m)),
             None,
-        )
+        ))
 
         cached = find_cached_task(discussion_peer, first_id)
         if cached:
@@ -1308,9 +1382,12 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
                 _write_manifest(cached_dir, cached_data)
                 await upload_media_group(
                     cached_files,
-                    target,
+                    dest_peer,
                     caption=caption,
                     status_message=status_message,
+                    kinds=cached_data.get("kinds")
+                    or _derive_kinds_from_messages(cached_files, members),
+                    reply_to=dest_reply_to,
                 )
                 sent += 1
             except Exception as e:
@@ -1326,10 +1403,12 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
         try:
             await process_album(
                 members,
-                target,
+                dest_peer,
                 comment_dir,
                 status_message=status_message,
                 source_peer=discussion_peer,
+                source_client=user_td,
+                reply_to=dest_reply_to,
             )
             sent += 1
         except Exception as e:
@@ -1354,6 +1433,23 @@ async def transfer_channel_comments(channel_peer, post_id, target, status_messag
     return sent, len(albums)
 
 
+async def _is_broadcast_channel(peer, source_client=None):
+    """判断 peer 是否广播频道。查不到类型时返回 None（调用方按“继续”处理）。"""
+    for td in (source_client, user_td, bot_td):
+        if td is None:
+            continue
+        try:
+            chat_id = await resolve_chat_id(td, peer)
+            chat = await td.get_chat(chat_id)
+        except Exception:
+            continue
+        ctype = (chat.get("type") or {}).get("@type")
+        if ctype == "chatTypeSupergroup":
+            return bool(chat["type"].get("is_channel"))
+        return False
+    return None
+
+
 async def precheck_comments(channel_peer, post_id, status_message=None, source_client=None):
     """主贴传输前先判断评论区能不能转。
 
@@ -1373,21 +1469,9 @@ async def precheck_comments(channel_peer, post_id, status_message=None, source_c
             logging.exception("Failed to report comment precheck result")
 
     try:
-        entity = None
-        for candidate_client in (source_client, user_client, client):
-            if candidate_client is None:
-                continue
-            try:
-                entity = await candidate_client.get_entity(channel_peer)
-                break
-            except Exception:
-                continue
-
-        if entity is not None:
-            if not isinstance(entity, types.Channel):
-                return "na"
-            if not getattr(entity, "broadcast", False):
-                return "na"
+        is_channel = await _is_broadcast_channel(channel_peer, source_client)
+        if is_channel is not None and not is_channel:
+            return "na"
     except Exception:
         logging.exception("Comment precheck failed")
         return "ok"
@@ -1399,7 +1483,7 @@ async def precheck_comments(channel_peer, post_id, status_message=None, source_c
         )
         return "blocked"
 
-    if not ENABLE_USER_LOGIN or user_client is None:
+    if not user_available():
         await report(
             "💬 评论区未处理：未启用个人号登录，无法读取评论区媒体。"
             "帖子本身照常转存。"
@@ -1413,11 +1497,7 @@ async def precheck_comments(channel_peer, post_id, status_message=None, source_c
         )
     except Exception as e:
         await report(
-            "💬 评论区读取失败：个人号无法访问该频道的讨论群"
-            "（可能个人号未加入讨论群）。\n"
-            f"原因：{type(e).__name__}: {e}\n"
-            "帖子本身照常转存。"
-        )
+            _comment_thread_error_text(e) + "\n帖子本身照常转存。")
         return "blocked"
 
     if discussion_peer is None or anchor_id is None:
@@ -1430,26 +1510,15 @@ async def precheck_comments(channel_peer, post_id, status_message=None, source_c
     return "ok"
 
 
-async def maybe_transfer_comments(channel_peer, post_id, target, status_message=None, source_client=None):
+async def maybe_transfer_comments(channel_peer, post_id, target, status_message=None, source_client=None, main_post_id=None):
     """仅当来源是广播频道帖子时，自动转存其评论区媒体。
 
     任何异常都只记日志，不影响帖子本身的转存结果。
     返回 (sent_albums, total_albums)。
     """
     try:
-        entity = None
-        for candidate_client in (source_client, user_client, client):
-            if candidate_client is None:
-                continue
-            try:
-                entity = await candidate_client.get_entity(channel_peer)
-                break
-            except Exception:
-                continue
-
-        if not isinstance(entity, types.Channel):
-            return 0, 0
-        if not getattr(entity, "broadcast", False):
+        is_channel = await _is_broadcast_channel(channel_peer, source_client)
+        if not is_channel:
             return 0, 0
 
         return await transfer_channel_comments(
@@ -1457,21 +1526,20 @@ async def maybe_transfer_comments(channel_peer, post_id, target, status_message=
             post_id,
             target,
             status_message=status_message,
+            main_post_id=main_post_id,
         )
     except Exception:
         logging.exception("Auto comment transfer failed")
         return 0, 0
-
-# <<< 修改结束
 
 
 async def get_album_messages(peer, linked_message, source_client=None):
     """
     先精确获取链接消息。
 
-    如果有 grouped_id：
+    如果有 grouped_id（TDLib 的 media_album_id）：
       对链接消息 ID 前后的一小段“明确 ID”逐个查询，
-      找出 grouped_id 相同的媒体。
+      找出 media_album_id 相同的媒体。
 
     整个过程不调用历史消息接口。
     """
@@ -1479,12 +1547,14 @@ async def get_album_messages(peer, linked_message, source_client=None):
     if not linked_message:
         return []
 
-    source_client = source_client or getattr(linked_message, "_client", None) or get_source_client()
+    td = source_client or bot_td
+    chat_id = await resolve_chat_id(td, peer)
 
-    if not linked_message.grouped_id:
+    gid = msg_grouped_id(linked_message)
+    if not gid:
         return [linked_message]
 
-    start_id = linked_message.id
+    start_id = msg_id(linked_message)
     begin = max(1, start_id - GROUP_PROBE_RADIUS)
     end = start_id + GROUP_PROBE_RADIUS
 
@@ -1498,38 +1568,34 @@ async def get_album_messages(peer, linked_message, source_client=None):
         end,
     )
 
-    # >>> 修改开始：媒体组成员必须使用读取原消息的同一客户端
-    messages = await source_client.get_messages(
-        peer,
-        ids=candidate_ids,
-    )
-    # <<< 修改结束
-
-    if not isinstance(messages, list):
-        messages = [messages] if messages else []
-
-    grouped_id = linked_message.grouped_id
+    # 媒体组成员必须使用读取原消息的同一客户端
+    messages = await td.get_messages(chat_id, candidate_ids)
 
     members = [
         m for m in messages
         if m
-        and m.grouped_id == grouped_id
-        and m.media
+        and msg_grouped_id(m) == gid
+        and msg_has_media(m)
     ]
 
     # 防止 Telegram/权限情况下探测不到其他成员时把原消息弄丢
-    if linked_message.media and linked_message.id not in {
-        m.id for m in members
+    if msg_has_media(linked_message) and msg_id(linked_message) not in {
+        msg_id(m) for m in members
     }:
         members.append(linked_message)
 
-    members.sort(key=lambda m: m.id)
+    members.sort(key=msg_id)
 
     logging.info(
+        "Album probe detail: %s",
+        [(msg_id(m), msg_grouped_id(m), msg_kind(m))
+         for m in messages if m],
+    )
+    logging.info(
         "Album found: grouped_id=%s members=%s ids=%s",
-        grouped_id,
+        gid,
         len(members),
-        [m.id for m in members],
+        [msg_id(m) for m in members],
     )
 
     return members
@@ -1539,7 +1605,7 @@ async def get_album_messages(peer, linked_message, source_client=None):
 # ============================================================
 STATUS_LOCKS = {}
 
-# Telegram 状态消息编辑限速：同一条消息默认至少间隔 3 秒。
+# Telegram 状态消息编辑限速：同一条消息默认至少间隔 15 秒。
 STATUS_EDIT_MIN_INTERVAL = 15.0
 STATUS_EDIT_NEXT_ALLOWED = {}
 STATUS_EDIT_FLOOD_UNTIL = {}
@@ -1555,15 +1621,21 @@ def get_status_lock(message_id):
     return lock
 
 
+def _flood_wait_seconds(e):
+    """是 FloodWait 时返回应等秒数（含 2 秒缓冲），否则返回 None。"""
+    if isinstance(e, TdError) and e.is_flood:
+        return (e.flood_seconds() or 5) + 2
+    return None
+
+
 async def _scheduled_status_edit(message, message_id):
-    """统一状态消息的 5 秒调度器。
+    """统一状态消息的调度器。
 
     规则：
-      - 同一条状态消息从最近一次成功编辑开始，至少间隔 5 秒。
-      - 5 秒内产生的任意多次状态变化只保留最后状态。
-      - 到第 5 秒自动发送最后状态，不需要再等下一次进度回调。
-      - force 参数不再绕过 5 秒限制。
-      - Telegram 返回的 FloodWait 秒数不参与计算；仍按固定 5 秒重试。
+      - 同一条状态消息从最近一次成功编辑开始，至少间隔 STATUS_EDIT_MIN_INTERVAL。
+      - 间隔内产生的任意多次状态变化只保留最后状态。
+      - 到点自动发送最后状态，不需要再等下一次进度回调。
+      - Telegram 返回的 FloodWait 秒数不参与固定间隔计算；按官方秒数等待重试。
     """
     try:
         while True:
@@ -1591,9 +1663,9 @@ async def _scheduled_status_edit(message, message_id):
                     STATUS_EDIT_FLOOD_UNTIL.pop(message_id, None)
                     return
                 except Exception as e:
-                    if type(e).__name__ == "FloodWaitError":
+                    wait_seconds = _flood_wait_seconds(e)
+                    if wait_seconds is not None:
                         # 乖乖听官方的话，要求等多久就等多久，外加 2 秒安全缓冲
-                        wait_seconds = getattr(e, 'seconds', 5) + 2
                         STATUS_EDIT_NEXT_ALLOWED[message_id] = (
                             time.monotonic() + wait_seconds
                         )
@@ -1626,7 +1698,7 @@ async def _scheduled_status_edit(message, message_id):
 
 
 async def edit_status(message, text):
-    """记录最新状态，并按整条状态消息统一 5 秒节流。"""
+    """记录最新状态，并按整条状态消息统一节流。"""
     global GLOBAL_STATUS_MESSAGE
 
     if GLOBAL_STATUS_MESSAGE is not None:
@@ -1666,9 +1738,9 @@ async def edit_status(message, text):
                 time.monotonic() + STATUS_EDIT_MIN_INTERVAL
             )
         except Exception as e:
-            if type(e).__name__ == "FloodWaitError":
+            wait_seconds = _flood_wait_seconds(e)
+            if wait_seconds is not None:
                 # 乖乖听官方的话，要求等多久就等多久，外加 2 秒安全缓冲
-                wait_seconds = getattr(e, 'seconds', 5) + 2
                 STATUS_EDIT_NEXT_ALLOWED[message_id] = (
                     time.monotonic() + wait_seconds
                 )
@@ -1717,45 +1789,40 @@ async def create_or_move_global_status(event=None, force_new=False):
         GLOBAL_STATUS_CHAT_ID = int(event.chat_id or event.sender_id)
 
     if force_new:
-        # 1. 强制清理旧消息：不依赖内存对象，直接用 ID 暴力强杀
+        # 1. 强制清理旧消息：不依赖内存对象，直接用 ID 删除
         if GLOBAL_STATUS_CHAT_ID and GLOBAL_STATUS_MESSAGE_ID:
             try:
-                await client.delete_messages(
-                    GLOBAL_STATUS_CHAT_ID, 
-                    [int(GLOBAL_STATUS_MESSAGE_ID)]
+                await bot_td.delete_messages(
+                    GLOBAL_STATUS_CHAT_ID,
+                    [int(GLOBAL_STATUS_MESSAGE_ID)],
                 )
             except Exception as e:
                 logging.info("Old global status delete skipped: %s", e)
-            
+
             await cleanup_status_message_state(GLOBAL_STATUS_MESSAGE_ID)
-        
+
         # 2. 彻底清空，确保下方一定会触发新建逻辑
         GLOBAL_STATUS_MESSAGE = None
         GLOBAL_STATUS_MESSAGE_ID = None
     else:
-        # 正常恢复流程：内存为空但有 ID 时，尝试获取旧消息继续用
+        # 正常恢复流程：内存为空但有 ID 时，直接按 ID 继续用
         if GLOBAL_STATUS_MESSAGE is None and GLOBAL_STATUS_CHAT_ID and GLOBAL_STATUS_MESSAGE_ID:
-            try:
-                fetched = await client.get_messages(
-                    GLOBAL_STATUS_CHAT_ID, ids=int(GLOBAL_STATUS_MESSAGE_ID)
-                )
-                if isinstance(fetched, list):
-                    fetched = fetched[0] if fetched else None
-                GLOBAL_STATUS_MESSAGE = fetched
-            except Exception:
-                GLOBAL_STATUS_MESSAGE = None
+            GLOBAL_STATUS_MESSAGE = BotMessage(
+                GLOBAL_STATUS_CHAT_ID, GLOBAL_STATUS_MESSAGE_ID)
 
     # 3. 如果依然为空（被强杀或获取失败），在最底部发送干干净净的新消息
     if GLOBAL_STATUS_MESSAGE is None and GLOBAL_STATUS_CHAT_ID:
         reply_to = GLOBAL_LAST_USER_MESSAGE_ID if GLOBAL_LAST_USER_MESSAGE_ID else None
-        GLOBAL_STATUS_MESSAGE = await client.send_message(
+        sent = await bot_td.send_text(
             GLOBAL_STATUS_CHAT_ID,
             queue_status_text(),
-            reply_to=reply_to,
-            link_preview=False,
+            reply_to_message_id=reply_to,
+            disable_preview=True,
         )
+        GLOBAL_STATUS_MESSAGE = BotMessage(
+            GLOBAL_STATUS_CHAT_ID, from_td_message_id(sent.get("id", 0)))
         GLOBAL_STATUS_MESSAGE_ID = GLOBAL_STATUS_MESSAGE.id
-        
+
         # 给新消息挂上 1 秒的首发缓冲锁，保证秒回后的迅速刷新
         STATUS_EDIT_NEXT_ALLOWED[GLOBAL_STATUS_MESSAGE.id] = (
             time.monotonic() + 1.0
@@ -1822,45 +1889,10 @@ def is_video(path):
     }
 
 
-def is_telegram_video(message):
-    """根据 Telegram 消息本身判断是否为视频，不依赖下载后的文件后缀。"""
-    if getattr(message, "video", False):
-        return True
-
-    media_file = getattr(message, "file", None)
-    mime_type = getattr(media_file, "mime_type", None)
-    if isinstance(mime_type, str) and mime_type.lower().startswith("video/"):
-        return True
-
-    document = getattr(message, "document", None)
-    for attribute in getattr(document, "attributes", None) or []:
-        if isinstance(attribute, types.DocumentAttributeVideo):
-            return True
-
-    return False
-
-
-def msg_image_extension(message):
-    """来源是图片时应补的扩展名；不是图片返回 None。
-
-    照片（message.photo）本身无文件名，TG 照片是 JPEG，补 .jpg；
-    document 型图片按 mime 补（jpeg/png/webp/gif），上传仍按
-    document 发，只补后缀不转类型。
-    """
-    if getattr(message, "photo", None):
-        return ".jpg"
-    media_file = getattr(message, "file", None)
-    ext = _image_ext_from_mime(getattr(media_file, "mime_type", None))
-    if ext:
-        return ext
-    document = getattr(message, "document", None)
-    return _image_ext_from_mime(getattr(document, "mime_type", None))
-
-
 def ensure_video_extension(message, path):
     """Telegram 判定为视频但下载结果没有扩展名时，只补 .mp4。"""
     path = Path(path)
-    if not is_telegram_video(message):
+    if not msg_is_video(message):
         return path
     if path.suffix.lower() not in ("", ".bin"):
         return path
@@ -1875,7 +1907,7 @@ def ensure_video_extension(message, path):
 async def ensure_video_extension_ffprobe(message, path):
     """最后一道兜底：Telegram 明确是视频时，用 FFprobe 确认无扩展名/.bin 文件是否为视频。"""
     path = Path(path)
-    if not path.is_file() or not is_telegram_video(message):
+    if not path.is_file() or not msg_is_video(message):
         return path
 
     if path.suffix.lower() not in ("", ".bin"):
@@ -2046,629 +2078,68 @@ async def split_video_ffmpeg(path, output_dir, status_message=None, file_index=1
 
 
 def get_display_name(message, fallback=None):
-    """状态显示：优先实际文件名，其次 Telegram 媒体文件名/标题/Caption，最后兜底。"""
-    media_file = getattr(message, "file", None)
-    name = getattr(media_file, "name", None) if media_file else None
+    """状态显示：优先实际文件名，其次 Caption，最后兜底。"""
+    name, _size = msg_file_info(message)
     if name:
         return Path(str(name)).name
 
-    document = getattr(message, "document", None)
-    if document:
-        for attr in getattr(document, "attributes", None) or []:
-            name = getattr(attr, "file_name", None)
-            if name:
-                return Path(str(name)).name
-
-    caption = getattr(message, "message", None) or getattr(message, "text", None)
+    caption = msg_caption(message)
     if caption:
         caption = " ".join(str(caption).split())
         if len(caption) > 80:
             caption = caption[:77] + "..."
         return caption
 
-    return fallback or f"媒体_{getattr(message, 'id', 'unknown')}"
+    return fallback or f"媒体_{msg_id(message) if message else 'unknown'}"
 
 
 # ============================================================
-# TDLib 高速下载引擎（Telegram 官方库）
-#
-# 机器人号、个人号各一个 TDLib 实例，只负责下载 TG 文件：
-# Telethon 侧决定用哪个号下，这里就用对应号的 TDLib 去下。
-# TDLib 不可用（未装 tdjson、个人号未登录等）或下载失败时，
-# download_message_parallel 自动回退原 Telethon 下载路径。
-# 个人号 TDLib 需先运行一次 td_login.py 完成登录。
+# 下载（TDLib）
 # ============================================================
-TDLIB_ROOT = BASE_DIR / "tdlib"
-
-try:
-    import tdjson as _tdjson
-except Exception:
-    _tdjson = None
-
-_td_log_configured = False
-_td_import_warned = False
-
-
-def _td_extract_file(td_message):
-    """从 TDLib 的 message 对象里取出可下载文件，返回 (file_id, size) 或 None。"""
-    content = td_message.get("content") or {}
-    ctype = content.get("@type")
-    file_obj = None
-    try:
-        if ctype == "messageDocument":
-            file_obj = content["document"]["document"]
-        elif ctype == "messageVideo":
-            file_obj = content["video"]["video"]
-        elif ctype == "messageAudio":
-            file_obj = content["audio"]["audio"]
-        elif ctype == "messageAnimation":
-            file_obj = content["animation"]["animation"]
-        elif ctype == "messageVoiceNote":
-            file_obj = content["voice_note"]["voice"]
-        elif ctype == "messageVideoNote":
-            file_obj = content["video_note"]["video"]
-        elif ctype == "messageSticker":
-            file_obj = content["sticker"]["sticker"]
-        elif ctype == "messagePhoto":
-            sizes = content["photo"]["sizes"]
-            if sizes:
-                file_obj = sizes[-1]["photo"]
-    except Exception:
-        return None
-    if not file_obj:
-        return None
-    return file_obj["id"], file_obj.get("size", 0)
-
-
-def _td_user_has_login():
-    """个人号 TDLib 是否已登录过：登录后数据库目录里会出现 td.binlog 等文件，
-    只剩空的 files 子目录说明还没用 td_login.py 登录过。"""
-    try:
-        return any(p.name != "files" for p in (TDLIB_ROOT / "user").iterdir())
-    except OSError:
-        return False
-
-
-def _tdlib_status_text():
-    """TDLib 高速下载的当前状态（总状态消息里显示用）。"""
-    if _tdjson is None:
-        return "未安装（走原下载）"
-    bot = _td_engines.get("bot")
-    bot_text = "✅" if bot is not None and bot._available else "⏳未就绪"
-    if user_client is None:
-        user_text = "未启用"
-    elif not _td_user_has_login():
-        user_text = "⚠️未登录"
-    else:
-        user_engine = _td_engines.get("user")
-        user_text = "✅" if user_engine is not None and user_engine._available else "⏳未就绪"
-    return f"机器人号{bot_text} / 个人号{user_text}"
-
-
-# TDLib 下载卡死检测：零进展 2 分钟、或 60 秒窗口平均低于 50 KB/s
-# （字节还在 trickle 涨也算卡死，2026-12-28 真机 1.1 KB/s 堵队列），
-# 就取消并重连该文件，最多重启 3 次；仍不行抛错回退 Telethon 下载。
-# 300 KB/s 这类慢但正常的速度不触发。旧 v2 的卡死检测在 td_client.py，
-# 现行主程序不 import 它，等于没生效，这次直接接进现行下载路径。
-TD_STALL_ZERO_SECONDS = 120
-TD_STALL_SLOW_WINDOW = 60
-TD_STALL_SLOW_BPS = 50 * 1024
-TD_STALL_MAX_RESTARTS = 3
-TD_DOWNLOAD_DEADLINE = 3600
-
-
-def _td_stall_reason(samples, now, last_progress_at):
-    """samples=[(时刻, 已下载字节)]。返回 'stalled'/'slow'/None。"""
-    if now - last_progress_at >= TD_STALL_ZERO_SECONDS:
-        return "stalled"
-    old = None
-    for t, size in samples:
-        if t <= now - TD_STALL_SLOW_WINDOW:
-            old = (t, size)
-        else:
-            break
-    if old is None or not samples:
-        return None
-    window = now - old[0]
-    if window < TD_STALL_SLOW_WINDOW:
-        return None
-    gained = samples[-1][1] - old[1]
-    if 0 < gained < TD_STALL_SLOW_BPS * window:
-        return "slow"
-    return None
-
-
-class TdLibEngine:
-    """一个账号的 TDLib 下载实例：后台线程收更新，asyncio 侧发请求。"""
-
-    def __init__(self, kind):
-        # kind: "bot"（机器人 token 登录）/ "user"（个人号，靠 td_login.py 预先登录）
-        self.kind = kind
-        self.db_dir = TDLIB_ROOT / kind
-        self._client_id = None
-        self._thread = None
-        self._loop = None
-        self._ready = None
-        self._pending = {}        # @extra -> asyncio.Future
-        self._extra_seq = 0
-        self._file_done = {}      # file_id -> asyncio.Future（完成时置为 file 对象）
-        self._file_progress = {}  # file_id -> callable(downloaded, total)
-        self._available = False
-        self._warned_no_login = False
-        self._download_lock = asyncio.Lock()
-
-    # ---------- 后台线程 ----------
-    def _send_raw(self, obj):
-        _tdjson.td_send(self._client_id, json.dumps(obj).encode())
-
-    def _thread_main(self):
-        self.db_dir.mkdir(parents=True, exist_ok=True)
-        (self.db_dir / "files").mkdir(parents=True, exist_ok=True)
-        self._client_id = _tdjson.td_create_client_id()
-        self._send_raw({"@type": "getAuthorizationState", "@extra": "kick"})
-        while True:
-            raw = _tdjson.td_receive(2.0)
-            if not raw:
-                continue
-            try:
-                update = json.loads(raw)
-            except Exception:
-                continue
-            try:
-                self._handle(update)
-            except Exception:
-                logging.exception("TDLib(%s) 处理更新出错", self.kind)
-
-    def _handle(self, update):
-        extra = update.get("@extra")
-        if extra is not None:
-            fut = self._pending.pop(str(extra), None)
-            if fut is not None:
-                if self._loop is not None:
-                    self._loop.call_soon_threadsafe(
-                        lambda f=fut, u=update:
-                        None if f.done() else f.set_result(u))
-                return
-        utype = update.get("@type")
-        if utype == "updateAuthorizationState":
-            self._handle_auth(update["authorization_state"]["@type"])
-        elif utype == "updateFile":
-            f = update["file"]
-            fid = f["id"]
-            cb = self._file_progress.get(fid)
-            if cb is not None:
-                cb(f["local"].get("downloaded_size", 0), f.get("size", 0))
-            if f["local"].get("is_downloading_completed"):
-                fut = self._file_done.pop(fid, None)
-                if fut is not None and self._loop is not None:
-                    self._loop.call_soon_threadsafe(
-                        lambda fu=fut, u=f:
-                        None if fu.done() else fu.set_result(u))
-
-    def _handle_auth(self, state):
-        if state == "authorizationStateWaitTdlibParameters":
-            self._send_raw({
-                "@type": "setTdlibParameters",
-                "database_directory": str(self.db_dir),
-                "files_directory": str(self.db_dir / "files"),
-                "use_message_database": True,
-                "use_secret_chats": False,
-                "api_id": int(API_ID),
-                "api_hash": str(API_HASH),
-                "system_language_code": "zh",
-                "device_model": "tg-media-bot",
-                "application_version": "1.0",
-            })
-        elif state == "authorizationStateWaitEncryptionKey":
-            self._send_raw({"@type": "setDatabaseEncryptionKey",
-                            "new_encryption_key": ""})
-        elif state == "authorizationStateWaitPhoneNumber":
-            if self.kind == "bot":
-                self._send_raw({"@type": "checkAuthenticationBotToken",
-                                "token": str(BOT_TOKEN)})
-            else:
-                self._finish_start(
-                    False,
-                    "个人号 TDLib 未登录：请先在服务器上运行 td_login.py 登录一次")
-        elif state == "authorizationStateReady":
-            self._finish_start(True, None)
-        elif state in ("authorizationStateClosed",
-                       "authorizationStateClosing"):
-            self._finish_start(False, "TDLib 连接已关闭")
-
-    def _finish_start(self, ok, error):
-        self._available = ok
-        if self._loop is not None and self._ready is not None:
-            self._loop.call_soon_threadsafe(self._ready.set)
-        if ok:
-            logging.info("TDLib(%s) 已就绪", self.kind)
-        elif error:
-            logging.warning("TDLib(%s) 不可用：%s", self.kind, error)
-
-    # ---------- asyncio 侧 ----------
-    async def ensure_started(self):
-        global _td_log_configured
-        if _tdjson is None:
-            return False
-        if self._thread is not None:
-            if self._available:
-                return True
-            if self._ready is not None and not self._ready.is_set():
-                try:
-                    await asyncio.wait_for(self._ready.wait(), timeout=30)
-                except asyncio.TimeoutError:
-                    return False
-            return self._available
-        if self.kind == "user" and not _td_user_has_login():
-            # 个人号没登录过就不要创建 TDLib 客户端：它会占住数据库，
-            # 反而让 td_login.py 打不开。只提醒一次。
-            if not self._warned_no_login:
-                self._warned_no_login = True
-                logging.warning(
-                    "TDLib(user) 不可用：个人号 TDLib 未登录，"
-                    "请先在服务器上运行 td_login.py 登录一次")
-            return False
-        if not _td_log_configured:
-            _td_log_configured = True
-            try:
-                _tdjson.td_execute(json.dumps(
-                    {"@type": "setLogVerbosityLevel",
-                     "new_verbosity_level": 1}).encode())
-            except Exception:
-                pass
-        self._loop = asyncio.get_running_loop()
-        self._ready = asyncio.Event()
-        self._thread = threading.Thread(
-            target=self._thread_main, name=f"tdlib-{self.kind}", daemon=True)
-        self._thread.start()
-        try:
-            await asyncio.wait_for(self._ready.wait(), timeout=60)
-        except asyncio.TimeoutError:
-            logging.warning("TDLib(%s) 启动超时", self.kind)
-            return False
-        return self._available
-
-    def close(self):
-        """退出时优雅关闭 TDLib 客户端，避免原生线程在进程退出时崩溃。"""
-        if self._client_id is None or _tdjson is None:
-            return
-        try:
-            _tdjson.td_send(self._client_id, json.dumps({"@type": "close"}).encode())
-        except Exception:
-            pass
-        if self._thread is not None:
-            self._thread.join(timeout=10)
-
-    async def call(self, obj, timeout=60):
-        if not self._available:
-            raise RuntimeError(f"TDLib({self.kind}) 不可用")
-        self._extra_seq += 1
-        extra = f"req-{self._extra_seq}"
-        fut = self._loop.create_future()
-        self._pending[extra] = fut
-        payload = dict(obj)
-        payload["@extra"] = extra
-        self._send_raw(payload)
-        try:
-            result = await asyncio.wait_for(fut, timeout=timeout)
-        finally:
-            self._pending.pop(extra, None)
-        if result.get("@type") == "error":
-            raise RuntimeError(
-                f"TDLib 错误 {result.get('code')}: {result.get('message')}")
-        return result
-
-    async def ensure_chat(self, chat_id, username=None):
-        """让 TDLib 先认识这个会话：刚启动的 TDLib 没见过的会话直接取消息
-        会报 Chat not found。先直接查；不行就按用户名搜（公开会话）；
-        再不行就拉一次会话列表，把会话载入本地状态。"""
-        try:
-            await self.call({"@type": "getChat", "chat_id": chat_id}, timeout=30)
-            return
-        except Exception:
-            pass
-        if username:
-            try:
-                await self.call(
-                    {"@type": "searchPublicChat", "username": username},
-                    timeout=30)
-                return
-            except Exception:
-                pass
-        try:
-            await self.call(
-                {"@type": "getChats",
-                 "chat_list": {"@type": "chatListMain"},
-                 "limit": 500},
-                timeout=30)
-        except Exception:
-            pass
-
-    async def download_file(self, chat_id, td_message_id, progress_cb=None):
-        """取消息并用 TDLib 下载其中的媒体文件，成功返回本地文件 Path。"""
-        async with self._download_lock:
-            msg = await self.call(
-                {"@type": "getMessage", "chat_id": chat_id,
-                 "message_id": td_message_id},
-                timeout=30)
-            found = _td_extract_file(msg)
-            if not found:
-                raise RuntimeError("TDLib 消息里没有可下载的文件")
-            file_id, _size = found
-            done_fut = self._loop.create_future()
-            self._file_done[file_id] = done_fut
-            progress = {"size": None, "at": time.monotonic(),
-                        "samples": []}
-
-            def _cb(downloaded, total):
-                now = time.monotonic()
-                if progress["size"] is None:
-                    # 首个回调可能是续传的已有字节，只作基线不算速度
-                    progress["size"] = downloaded
-                    progress["at"] = now
-                    progress["samples"] = [(now, downloaded)]
-                elif downloaded > progress["size"]:
-                    progress["size"] = downloaded
-                    progress["at"] = now
-                    progress["samples"].append((now, downloaded))
-                    while (len(progress["samples"]) > 2
-                           and progress["samples"][1][0]
-                           <= now - TD_STALL_SLOW_WINDOW):
-                        progress["samples"].pop(0)
-                if progress_cb is not None:
-                    progress_cb(downloaded, total)
-
-            self._file_progress[file_id] = _cb
-            try:
-                deadline = time.monotonic() + TD_DOWNLOAD_DEADLINE
-                restarts = 0
-                while True:
-                    await self.call(
-                        {"@type": "downloadFile", "file_id": file_id,
-                         "priority": 32, "offset": 0, "limit": 0,
-                         "synchronous": False},
-                        timeout=30)
-                    progress["at"] = time.monotonic()
-                    if progress["samples"]:
-                        progress["samples"] = [
-                            (time.monotonic(), progress["size"] or 0)]
-                    while True:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise asyncio.TimeoutError(
-                                f"TDLib download timed out: "
-                                f"file_id={file_id}")
-                        try:
-                            file_obj = await asyncio.wait_for(
-                                asyncio.shield(done_fut),
-                                timeout=min(5, remaining))
-                            break
-                        except asyncio.TimeoutError:
-                            if done_fut.done():
-                                file_obj = done_fut.result()
-                                break
-                            reason = _td_stall_reason(
-                                progress["samples"], time.monotonic(),
-                                progress["at"])
-                            if reason is None:
-                                continue
-                            if restarts >= TD_STALL_MAX_RESTARTS:
-                                raise asyncio.TimeoutError(
-                                    f"TDLib download {reason} at "
-                                    f"{progress['size']} bytes: "
-                                    f"file_id={file_id}")
-                            restarts += 1
-                            logging.warning(
-                                "TDLib download %s at %s bytes, "
-                                "restarting (%s/%s): file_id=%s",
-                                reason, progress["size"], restarts,
-                                TD_STALL_MAX_RESTARTS, file_id)
-                            try:
-                                await self.call(
-                                    {"@type": "cancelDownloadFile",
-                                     "file_id": file_id,
-                                     "only_if_pending": False},
-                                    timeout=30)
-                            except Exception:
-                                pass
-                            break
-                    else:
-                        continue
-                    if done_fut.done():
-                        break
-                    # 卡死重启：已下部分留在 TDLib 文件目录，重新
-                    # downloadFile 续传，不从零下。
-                    continue
-            finally:
-                self._file_done.pop(file_id, None)
-                self._file_progress.pop(file_id, None)
-            local_path = file_obj["local"]["path"]
-            if not local_path or not Path(local_path).is_file():
-                raise RuntimeError("TDLib 下载完成但本地文件不存在")
-            return Path(local_path)
-
-
-_td_engines = {}
-
-
-def _td_engine_for(source_client):
-    kind = "user" if (user_client is not None
-                      and source_client is user_client) else "bot"
-    engine = _td_engines.get(kind)
-    if engine is None:
-        engine = TdLibEngine(kind)
-        _td_engines[kind] = engine
-    return engine
-
-
-async def download_via_tdlib(message, source_client, output_path,
-                             status_message=None, index=1, total_files=1):
-    """用 TDLib 下载 message 的媒体到 output_path。
-
-    成功返回 output_path；TDLib 不可用或失败返回 None，
-    调用方随即回退原 Telethon 下载路径。
-    """
-    global _td_import_warned
-    if _tdjson is None:
-        if not _td_import_warned:
-            _td_import_warned = True
-            logging.warning("未安装 tdjson，TDLib 下载不可用，走 Telethon 下载")
-        return None
-    engine = _td_engine_for(source_client)
-    if engine.kind == "user" and user_client is None:
-        return None
-    try:
-        if not await engine.ensure_started():
-            return None
-        chat_id = int(message.chat_id)
-        td_message_id = int(message.id) << 20
-    except Exception:
-        return None
-
-    total_size = getattr(getattr(message, "file", None), "size", None) or 0
-    state = {"downloaded": 0, "total": total_size}
-    samples = []
-
-    def _progress(downloaded, total):
-        state["downloaded"] = downloaded
-        if total:
-            state["total"] = total
-        now = time.monotonic()
-        samples.append((now, downloaded))
-        while len(samples) > 2 and samples[1][0] <= now - 5:
-            samples.pop(0)
-
-    identity = "👤个人号" if source_client is user_client else "🤖Bot"
-    started = time.monotonic()
-    stop_watcher = asyncio.Event()
-
-    async def _watch():
-        while not stop_watcher.is_set():
-            await asyncio.sleep(1.0)
-            if not status_message:
-                continue
-            downloaded = state["downloaded"]
-            total = state["total"]
-            if not total:
-                continue
-            if len(samples) >= 2 and samples[-1][0] > samples[0][0]:
-                speed = ((samples[-1][1] - samples[0][1])
-                         / (samples[-1][0] - samples[0][0]))
-            else:
-                speed = 0
-            percent = max(0.0, min(100.0, downloaded * 100 / total))
-            remaining = max(total - downloaded, 0)
-            eta = remaining / speed if speed > 0 else 0
-            eta_text = (
-                f"{int(eta // 60)}分{int(eta % 60)}秒"
-                if eta >= 60 else f"{int(eta)}秒"
-            )
-            try:
-                await edit_status(
-                    status_message,
-                    f"📥 下载 {index}/{total_files} | {identity}\n\n"
-                    f"🎬 {output_path.name}\n"
-                    f"{progress_bar(percent)} {percent:5.1f}%\n"
-                    f"{format_bytes(downloaded)} / {format_bytes(total)}\n"
-                    f"速度：{format_bytes(speed)}/s\n"
-                    f"预计剩余：{eta_text}"
-                )
-            except Exception:
-                pass
-
-    watcher = asyncio.ensure_future(_watch())
-    try:
-        username = getattr(getattr(message, "chat", None), "username", None)
-        await engine.ensure_chat(chat_id, username)
-        local_path = await engine.download_file(
-            chat_id, td_message_id, _progress)
-    except Exception as e:
-        logging.warning(
-            "TDLib 下载失败（chat=%s msg=%s），回退 Telethon 下载：%s",
-            chat_id, getattr(message, "id", "?"), e)
-        return None
-    finally:
-        stop_watcher.set()
-        watcher.cancel()
-
-    shutil.move(str(local_path), str(output_path))
-    elapsed = max(time.monotonic() - started, 0.001)
-    logging.info(
-        "TDLib download complete: file=%s size=%s speed=%s/s via=%s",
-        output_path.name,
-        format_bytes(output_path.stat().st_size),
-        format_bytes(output_path.stat().st_size / elapsed),
-        engine.kind,
-    )
-    return output_path
-
-
-async def _init_tdlib_engines():
-    """启动时后台预热 TDLib 引擎，把两个号的可用状态打到日志里。"""
-    if _tdjson is None:
-        logging.warning("未安装 tdjson，TDLib 高速下载不可用（走 Telethon 下载）")
-        return
-    await _td_engine_for(client).ensure_started()
-    if user_client is not None:
-        await _td_engine_for(user_client).ensure_started()
-    try:
-        await refresh_global_status()
-    except Exception:
-        pass
-
-
-async def download_message_parallel(
+async def download_message(
     message,
     task_dir,
     status_message=None,
     index=1,
     total_files=1,
+    source_client=None,
+    source_peer=None,
 ):
-    """Telegram 动态并行分块下载器。
+    """用来源号的 TDLib 下载 message 的媒体到 task_dir。
 
-    一个大文件不会固定使用 4 路。
-    每完成一个下载批次，就用实际吞吐量判断下一批：
-      4 -> 8 -> 12 -> 16
-    如果并发增加后明显掉速，则回退一档。
-    已下载的数据不会重复下载，下一批从新的 offset 继续。
+    文件命名与 v1 一致：{原名}_msg{消息ID}{后缀}，同一消息重试可命中
+    已下载完整文件直接跳过。普通 FloodWait 按 td_flood_retry 等待重试。
     """
-    if not message.media:
+    if not msg_has_media(message):
         return None
 
-    source_client = getattr(message, "_client", None) or get_source_client()
-    current_media = message.media
+    td = source_client or bot_td
+    chat_id = await resolve_chat_id(td, source_peer if source_peer is not None
+                                    else message.get("chat_id"))
+    mid = msg_id(message)
+    _name, total_size = msg_file_info(message)
+    identity = "👤个人号" if td is user_td else "🤖Bot"
 
-    media_file = getattr(message, "file", None)
-    total_size = getattr(media_file, "size", None)
-    
-    # --- 新增：精准打印使用的身份，清理之前的错误修改 ---
-    current_identity = "👤 个人号" if source_client is user_client else "🤖 Bot"
-    logging.info("🚀 开始下载鉴定: file=%s identity=[%s]", getattr(media_file, "name", "未知"), current_identity)
-    # ------------------------------    
-
-    # 每条 Telegram 消息使用独立文件名，避免同一媒体组内同名文件互相覆盖。
-    # 同一条消息重试时 message.id 不变，因此仍可命中自己的完整文件。
     task_dir = Path(task_dir)
     task_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_name = getattr(media_file, "name", None) if media_file else None
-    raw_name = Path(str(raw_name)).name if raw_name else f"media_{getattr(message, 'id', index)}"
+    raw_name = _name
+    raw_name = Path(str(raw_name)).name if raw_name else f"media_{mid}"
     name_path = Path(raw_name)
-    if is_telegram_video(message) and name_path.suffix.lower() in ("", ".bin"):
+    if msg_is_video(message) and name_path.suffix.lower() in ("", ".bin"):
         name_path = name_path.with_suffix(".mp4")
     else:
         image_ext = msg_image_extension(message)
         if image_ext and name_path.suffix.lower() in ("", ".bin"):
             name_path = name_path.with_suffix(image_ext)
 
-    message_id = getattr(message, "id", index)
-    output_name = f"{name_path.stem}_msg{message_id}{name_path.suffix}"
+    output_name = f"{name_path.stem}_msg{mid}{name_path.suffix}"
     output_path = task_dir / output_name
 
     # 老版本落盘的无后缀图片：同任务重试时改名命中，不重复下载。
     if msg_image_extension(message) and not output_path.is_file():
-        for legacy in (task_dir / f"{name_path.stem}_msg{message_id}",
-                       task_dir / f"{name_path.stem}_msg{message_id}.bin"):
+        for legacy in (task_dir / f"{name_path.stem}_msg{mid}",
+                       task_dir / f"{name_path.stem}_msg{mid}.bin"):
             if legacy.is_file():
                 try:
                     legacy.rename(output_path)
@@ -2690,1023 +2161,108 @@ async def download_message_parallel(
             message,
             ensure_image_extension(
                 output_path, msg_image_extension(message)))
-    # ========================================================
 
-    # 优先用 TDLib（官方库）下载；不可用/失败时回退下面的 Telethon 路径。
-    td_path = await download_via_tdlib(
-        message, source_client, output_path,
-        status_message=status_message, index=index,
-        total_files=total_files,
-    )
-    if td_path is not None:
-        return await ensure_video_extension_ffprobe(
-            message,
-            ensure_video_extension(
-                message,
-                ensure_image_extension(
-                    td_path, msg_image_extension(message)))
-        )
+    state = {"downloaded": 0, "total": total_size or 0}
+    samples = []
 
-    if not total_size or total_size < DOWNLOAD_PARALLEL_THRESHOLD_MB * 1024 * 1024:
-        started = time.monotonic()
-        last_update = [0.0]
+    def _progress(downloaded, total):
+        state["downloaded"] = downloaded
+        if total:
+            state["total"] = total
+        now = time.monotonic()
+        samples.append((now, downloaded))
+        while samples and now - samples[0][0] > 5:
+            samples.pop(0)
 
-        async def progress(current, total):
-            if not status_message or not total:
-                return
-            now = time.monotonic()
-            if current < total and now - last_update[0] < 1.0:
-                return
-            elapsed = max(now - started, 0.001)
-            speed = current / elapsed
-            percent = max(0.0, min(100.0, current * 100 / total))
-            remaining = max(total - current, 0)
+    started = time.monotonic()
+    stop_watcher = asyncio.Event()
+
+    async def _watch():
+        while not stop_watcher.is_set():
+            await asyncio.sleep(1.0)
+            if not status_message:
+                continue
+            downloaded = state["downloaded"]
+            total = state["total"]
+            if not total:
+                continue
+            if len(samples) >= 2 and samples[-1][0] > samples[0][0]:
+                speed = ((samples[-1][1] - samples[0][1])
+                         / (samples[-1][0] - samples[0][0]))
+            else:
+                speed = downloaded / max(time.monotonic() - started, 0.001)
+            percent = max(0.0, min(100.0, downloaded * 100 / total))
+            remaining = max(total - downloaded, 0)
             eta = remaining / speed if speed > 0 else 0
             eta_text = (
                 f"{int(eta // 60)}分{int(eta % 60)}秒"
                 if eta >= 60 else f"{int(eta)}秒"
             )
-            icon = "🎬" if getattr(message, "video", False) else "🖼"
-            last_update[0] = now
+            icon = "🎬" if msg_is_video(message) else "🖼"
             try:
-                current_id_label = "👤个人号" if source_client is user_client else "🤖Bot"
                 await edit_status(
                     status_message,
-                    f"📥 下载 {index}/{total_files} | {current_id_label}\n\n"
-                    f"{icon} {get_display_name(message)}\n"                    
+                    f"📥 下载 {index}/{total_files} | {identity}\n\n"
+                    f"{icon} {output_name}\n"
                     f"{progress_bar(percent)} {percent:5.1f}%\n"
-                    f"{format_bytes(current)} / {format_bytes(total)}\n"
+                    f"{format_bytes(downloaded)} / {format_bytes(total)}\n"
                     f"速度：{format_bytes(speed)}/s\n"
                     f"预计剩余：{eta_text}"
                 )
             except Exception:
                 pass
 
-        # 必须传入完整目标文件路径，不能只传目录；否则 Telethon 会按原始
-        # 文件名落盘，同名媒体会覆盖前一条消息。
-        path = await message.download_media(
-            file=str(output_path),
-            progress_callback=progress,
-        )
-        return await ensure_video_extension_ffprobe(
-            message,
-            ensure_video_extension(
-                message,
-                ensure_image_extension(
-                    path, msg_image_extension(message)))
-        ) if path else None
-
-    chunk_size = DOWNLOAD_CHUNK_SIZE
-    parts_dir = Path(task_dir) / f".parts_{getattr(message, 'id', index)}"    
-    parts_dir.mkdir(parents=True, exist_ok=True)
-
-    connections = DOWNLOAD_CONNECTIONS_MIN
-    best_speed = 0.0
-    last_adjust_speed = 0.0
-    downloaded = 0
-    last_update = 0.0
-    started = time.monotonic()
-    part_no = 0
-    offset = 0
-    progress_lock = asyncio.Lock()
-
-    async def update_status(force=False):
-        nonlocal last_update
-        if not status_message:
-            return
-        now = time.monotonic()
-        if not force and downloaded < total_size and now - last_update < 1.0:
-            return
-
-        elapsed = max(now - started, 0.001)
-        speed = downloaded / elapsed
-        percent = downloaded * 100 / total_size
-        remaining = max(total_size - downloaded, 0)
-        eta = remaining / speed if speed > 0 else 0
-        eta_text = (
-            f"{int(eta // 60)}分{int(eta % 60)}秒"
-            if eta >= 60 else f"{int(eta)}秒"
-        )
-        last_update = now
-
-        try:
-            current_id_label = "👤个人号" if source_client is user_client else "🤖Bot"
-            await edit_status(
-                status_message,
-                f"📥 下载 {index}/{total_files} | {current_id_label}\n\n"
-                f"🎬 {Path(output_name).name}\n"
-                f"{progress_bar(percent)} {percent:5.1f}%\n"
-                f"{format_bytes(downloaded)} / {format_bytes(total_size)}\n"
-                f"速度：{format_bytes(speed)}/s\n"
-                f"预计剩余：{eta_text}"
-            )
-        except Exception:
-            pass
-
-    await update_status(force=True)
-
-    async def download_range(part_no, start_offset, end_offset, batch_received):
-        nonlocal downloaded
-
-        part_path = parts_dir / f"part_{part_no:06d}"
-        expected = end_offset - start_offset
-        received = 0
-
-        try:
-            with open(part_path, "wb") as fp:
-                async for data in source_client.iter_download(
-                    current_media,
-                    offset=start_offset,
-                    limit=expected,
-                    request_size=chunk_size,
-                    chunk_size=chunk_size,
-                ):
-                    if not data:
-                        continue
-
-                    # Telethon 某些情况下可能返回超过剩余区间的数据。
-                    # 绝不允许写入当前 worker 的区间之外。
-                    remaining = expected - received
-                    if remaining <= 0:
-                        break
-                    if len(data) > remaining:
-                        data = data[:remaining]
-
-                    fp.write(data)
-                    n = len(data)
-                    received += n
-
-                    async with progress_lock:
-                        downloaded += n
-                        batch_received[0] += n
-                        await update_status()
-
-                    # 增加 0.05 秒软刹车，防止底层请求过快触发 FloodWait
-                    await asyncio.sleep(0.05)
-
-                    if received >= expected:
-                        break
-
-            if received != expected:
-                raise IOError(
-                    f"分块长度错误: part={part_no} "
-                    f"expected={expected} received={received}"
-                )
-
-            return part_path
-
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            part_path.unlink(missing_ok=True)
-            raise
-
-    all_parts = []
-
+    watcher = asyncio.ensure_future(_watch())
     try:
-        logging.info(
-            "Dynamic Telegram download: file=%s size=%s "
-            "connections=%s-%s step=%s",
-            output_name,
-            total_size,
-            DOWNLOAD_CONNECTIONS_MIN,
-            DOWNLOAD_CONNECTIONS_MAX,
-            DOWNLOAD_CONNECTIONS_STEP,
+        local_path = await td_flood_retry(
+            lambda: td.download(chat_id, mid, _progress),
+            attempts=3,
+            what="下载",
         )
-
-        while offset < total_size:
-            batch_start = time.monotonic()
-            batch_received = [0]
-            batch_parts = []
-
-            per_connection = max(chunk_size, DOWNLOAD_RANGE_PER_CONNECTION)
-            per_connection = ((per_connection + chunk_size - 1) // chunk_size) * chunk_size
-
-            # 只在这里计算本批范围；只有整个 batch 成功后才推进 offset/part_no。
-            ranges = []
-            batch_offset = offset
-            batch_part_no = part_no
-
-            for _ in range(connections):
-                if batch_offset >= total_size:
-                    break
-
-                end_offset = min(batch_offset + per_connection, total_size)
-                ranges.append((batch_part_no, batch_offset, end_offset))
-                batch_part_no += 1
-                batch_offset = end_offset
-
-            if not ranges:
-                break
-
-            logging.info(
-                "Download batch: file=%s connections=%s ranges=%s "
-                "range_start=%s range_end=%s total=%s",
-                output_name,
-                connections,
-                len(ranges),
-                ranges[0][1],
-                ranges[-1][2],
-                total_size,
-            )
-
-            batch_success = False
-            batch_attempt = 0
-            reference_refreshes = 0
-
-            class _ReferenceRefreshFailed(RuntimeError):
-                pass
-
-            while not batch_success:
-                batch_attempt += 1
-                try:
-                    batch_results = await asyncio.gather(
-                        *(download_range(part, start, end, batch_received)
-                          for part, start, end in ranges),
-                        return_exceptions=True,
-                    )
-
-                    errors = [
-                        item for item in batch_results
-                        if isinstance(item, BaseException)
-                    ]
-
-                    if errors:
-                        expired_error = next(
-                            (
-                                item for item in errors
-                                if isinstance(item, FileReferenceExpiredError)
-                            ),
-                            None,
-                        )
-
-                        if expired_error is not None:
-                            async with progress_lock:
-                                downloaded = max(
-                                    0, downloaded - batch_received[0]
-                                )
-                            batch_received[0] = 0
-
-                            for part, _, _ in ranges:
-                                (parts_dir / f"part_{part:06d}").unlink(
-                                    missing_ok=True
-                                )
-
-                            reference_refreshes += 1
-
-                            if reference_refreshes > 2:
-                                raise _ReferenceRefreshFailed(
-                                    f"刷新文件引用 2 次仍然失效：{output_name}"
-                                ) from expired_error
-
-                            logging.warning(
-                                "文件引用失效，刷新源消息："
-                                "file=%s message_id=%s refresh=%s/2",
-                                output_name,
-                                message.id,
-                                reference_refreshes,
-                            )
-
-                            peer = (
-                                getattr(message, "input_chat", None)
-                                or getattr(message, "chat_id", None)
-                            )
-
-                            try:
-                                fresh_message = await source_client.get_messages(
-                                    peer,
-                                    ids=message.id,
-                                )
-                            except Exception as refresh_error:
-                                raise _ReferenceRefreshFailed(
-                                    f"重新获取源消息失败：{output_name}"
-                                ) from refresh_error
-
-                            if (
-                                not fresh_message
-                                or not fresh_message.media
-                            ):
-                                raise _ReferenceRefreshFailed(
-                                    f"无法重新获取源消息或媒体：{output_name}"
-                                ) from expired_error
-
-                            current_media = fresh_message.media
-                            message.media = current_media
-
-                            logging.info(
-                                "文件引用已刷新：file=%s message_id=%s",
-                                output_name,
-                                message.id,
-                            )
-
-                            await asyncio.sleep(1)
-                            continue
-
-                        raise errors[0]
-
-                    batch_parts = batch_results
-                    batch_success = True
-
-                except asyncio.CancelledError:
-                    raise
-
-                except _ReferenceRefreshFailed:
-                    raise
-
-                except Exception:
-                    async with progress_lock:
-                        downloaded = max(
-                            0, downloaded - batch_received[0]
-                        )
-                    batch_received[0] = 0
-
-                    for part, _, _ in ranges:
-                        (parts_dir / f"part_{part:06d}").unlink(
-                            missing_ok=True
-                        )
-
-                    connections = max(
-                        DOWNLOAD_CONNECTIONS_MIN,
-                        connections - DOWNLOAD_CONNECTIONS_STEP,
-                    )
-
-                    logging.exception(
-                        "Download batch failed: file=%s attempt=%s; "
-                        "retrying same ranges with connections=%s",
-                        output_name,
-                        batch_attempt,
-                        connections,
-                    )
-
-                    await asyncio.sleep(min(batch_attempt, 3))
-
-                    if batch_attempt >= 5:
-                        raise RuntimeError(
-                            f"分块下载连续失败 {batch_attempt} 次，"
-                            f"当前批次范围 "
-                            f"{ranges[0][1]}-{ranges[-1][2]}"
-                        )
-
-            all_parts.extend(batch_parts)
-            offset = batch_offset
-            part_no = batch_part_no
-
-            batch_elapsed = max(time.monotonic() - batch_start, 0.001)
-            batch_bytes = batch_received[0]
-            batch_speed = batch_bytes / batch_elapsed
-
-            logging.info(
-                "Download batch complete: file=%s connections=%s "
-                "bytes=%s speed=%s/s next_offset=%s/%s",
-                output_name,
-                connections,
-                batch_bytes,
-                format_bytes(batch_speed),
-                offset,
-                total_size,
-            )
-
-            connections_changed = False
-
-            if batch_speed > 0:
-                if best_speed <= 0:
-                    best_speed = batch_speed
-                    last_adjust_speed = batch_speed
-                else:
-                    # 只在一个完整 32MiB/连接批次结束后调速。
-                    # 不使用 5 秒定时器，避免“检测时间到了但批次还没结束”的冲突。
-                    reference_speed = last_adjust_speed or best_speed or batch_speed
-
-                    if batch_speed >= reference_speed * DOWNLOAD_SPEED_UP_RATIO:
-                        if connections < DOWNLOAD_CONNECTIONS_MAX:
-                            connections = min(
-                                DOWNLOAD_CONNECTIONS_MAX,
-                                connections + DOWNLOAD_CONNECTIONS_STEP,
-                            )
-                            connections_changed = True
-                            logging.info(
-                                "Batch speed check: %.2f MB/s; increasing connections to %s",
-                                batch_speed / 1024 / 1024,
-                                connections,
-                            )
-                    elif batch_speed <= reference_speed * DOWNLOAD_SPEED_DOWN_RATIO:
-                        if connections > DOWNLOAD_CONNECTIONS_MIN:
-                            connections = max(
-                                DOWNLOAD_CONNECTIONS_MIN,
-                                connections - DOWNLOAD_CONNECTIONS_STEP,
-                            )
-                            connections_changed = True
-                            logging.info(
-                                "Batch speed check: %.2f MB/s; reducing connections to %s",
-                                batch_speed / 1024 / 1024,
-                                connections,
-                            )
-
-                    last_adjust_speed = batch_speed
-                    best_speed = max(best_speed, batch_speed)
-
-            await update_status(force=connections_changed)
-
-        # 严格按照 part_no / offset 顺序合并。
-        all_parts.sort(key=lambda x: int(x.stem.split("_")[-1]))
-
-        with open(output_path, "wb") as out:
-            for part_path in all_parts:
-                with open(part_path, "rb") as fp:
-                    while True:
-                        data = fp.read(1024 * 1024)
-                        if not data:
-                            break
-                        out.write(data)
-
-        if output_path.stat().st_size != total_size:
-            raise IOError(
-                f"合并后文件大小错误: expected={total_size} "
-                f"actual={output_path.stat().st_size}"
-            )
-
-        for part_path in all_parts:
-            part_path.unlink(missing_ok=True)
-
-        try:
-            parts_dir.rmdir()
-        except OSError:
-            pass
-
-        elapsed = max(time.monotonic() - started, 0.001)
-        final_speed = total_size / elapsed
-
-        logging.info(
-            "Dynamic Telegram download complete: file=%s "
-            "speed=%s/s final_connections=%s best_speed=%s/s",
-            output_name,
-            format_bytes(final_speed),
-            connections,
-            format_bytes(best_speed),
-        )
-
-        output_path = await ensure_video_extension_ffprobe(
-            message,
-            ensure_video_extension(
-                message,
-                ensure_image_extension(
-                    output_path, msg_image_extension(message)))
-        )
-        return output_path
-
-    except asyncio.CancelledError:
-        raise
     finally:
-        if parts_dir.exists():
-            for part_path in parts_dir.glob("part_*"):
-                part_path.unlink(missing_ok=True)
-            try:
-                parts_dir.rmdir()
-            except OSError:
-                pass
+        stop_watcher.set()
+        watcher.cancel()
 
-
-async def download_message(
-    message,
-    task_dir,
-    status_message=None,
-    index=1,
-    total_files=1,
-):
-    return await download_message_parallel(
+    shutil.move(str(local_path), str(output_path))
+    elapsed = max(time.monotonic() - started, 0.001)
+    logging.info(
+        "TDLib download complete: file=%s size=%s speed=%s/s via=%s",
+        output_path.name,
+        format_bytes(output_path.stat().st_size),
+        format_bytes(output_path.stat().st_size / elapsed),
+        "user" if td is user_td else "bot",
+    )
+    return await ensure_video_extension_ffprobe(
         message,
-        task_dir,
-        status_message=status_message,
-        index=index,
-        total_files=total_files,
+        ensure_video_extension(
+            message,
+            ensure_image_extension(
+                output_path, msg_image_extension(message))),
     )
 
-async def _parallel_big_upload(
-    file_path,
-    status_message=None,
-    file_index=1,
-    file_total=1,
-):
+
+async def _is_playable_video(path):
+    """ffprobe 能否解析该视频（缺 moov 等源文件损坏时返回 False）。
+
+    探测工具本身出问题（缺 ffprobe 等）时返回 True 不拦截，避免误杀；
+    环境自检会另外报告工具缺失。
     """
-    单个大文件动态多路 Telegram 上传。
-
-    规则与下载器保持一致：
-      4 路开始
-      每批完成后计算实际速度
-      >= 参考速度 * 1.05 -> 下一批 +4 路
-      <= 参考速度 * 0.85 -> 下一批 -4 路
-      路数限制 4~16
-      不在批次中途切换，避免 part/进度边界混乱。
-
-    每路每批约 UPLOAD_RANGE_PER_CONNECTION（32 MiB）。
-    """
-    file_path = Path(file_path)
-    total_size = file_size(file_path)
-
-    if total_size <= 0:
-        raise RuntimeError(f"文件大小无效: {file_path}")
-
-    part_size = UPLOAD_PART_SIZE
-    total_parts = (total_size + part_size - 1) // part_size
-    
-    # ====== 新增：在发往服务器前强制拦截超限文件，避免报底层 RPC 错 ======
-    if total_parts > 3999:
-        raise RuntimeError(
-            f"VBR 码率波动导致单个切片过大 (实际体积 {total_size/1024/1024:.1f}MB, "
-            f"分片数 {total_parts} > 3999)。已物理拦截，请调小 SPLIT_SIZE_MB。"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "json", str(path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-    # =========================================================
-
-    file_id = secrets.randbits(63)
-
-    connections = UPLOAD_CONNECTIONS_MIN
-    reference_speed = None
-    offset_part = 0
-    uploaded_bytes = 0
-    started = time.monotonic()
-    last_progress = [0.0]
-
-    progress_lock = asyncio.Lock()
-
-    async def update_progress(force=False):
-        if not status_message:
-            return
-
-        now = time.monotonic()
-        if not force and now - last_progress[0] < 1.0:
-            return
-
-        async with progress_lock:
-            now = time.monotonic()
-            if not force and now - last_progress[0] < 1.0:
-                return
-
-            current = min(uploaded_bytes, total_size)
-            elapsed = max(now - started, 0.001)
-            speed = current / elapsed
-            percent = max(
-                0.0,
-                min(100.0, current * 100 / total_size),
-            )
-            remaining = max(total_size - current, 0)
-            eta = remaining / speed if speed > 0 else 0
-
-            eta_text = (
-                f"{int(eta // 60)}分{int(eta % 60)}秒"
-                if eta >= 60
-                else f"{int(eta)}秒"
-            )
-
-            icon = "🎬" if is_video(file_path) else "🖼"
-
-            await edit_status(
-                status_message,
-                f"📤 上传媒体：{file_index}/{file_total}\n\n"
-                f"{icon} {file_path.name}\n"
-                f"{progress_bar(percent)} {percent:5.1f}%\n"
-                f"{format_bytes(current)} / {format_bytes(total_size)}\n"
-                f"速度：{format_bytes(speed)}/s\n"
-                f"预计剩余：{eta_text}\n"
-                f"并行：{connections} 路（自动调速）"
-            )
-            last_progress[0] = now
-
-    await update_progress(force=True)
-
-    async def upload_part(part_no):
-        nonlocal uploaded_bytes
-
-        offset = part_no * part_size
-        expected = min(part_size, total_size - offset)
-
-        def read_chunk():
-            with open(file_path, "rb") as fh:
-                fh.seek(offset)
-                return fh.read(expected)
-        data = await asyncio.to_thread(read_chunk)
-
-        if len(data) != expected:
-            raise IOError(
-                f"上传分块读取长度错误: part={part_no} "
-                f"expected={expected} received={len(data)}"
-            )
-
-        for attempt in range(1, UPLOAD_PART_RETRIES + 1):
-            try:
-                result = await client(
-                    functions.upload.SaveBigFilePartRequest(
-                        file_id=file_id,
-                        file_part=part_no,
-                        file_total_parts=total_parts,
-                        bytes=data,
-                    )
-                )
-
-                if not result:
-                    raise RuntimeError(
-                        f"Telegram 拒绝上传分块: part={part_no}"
-                    )
-
-                return len(data)
-
-            except FloodWaitError as e:
-                logging.warning(
-                    "Parallel upload FloodWait: file=%s part=%s "
-                    "wait=%ss attempt=%s/%s",
-                    file_path.name,
-                    part_no,
-                    e.seconds,
-                    attempt,
-                    UPLOAD_PART_RETRIES,
-                )
-
-                if attempt >= UPLOAD_PART_RETRIES:
-                    raise
-
-                await asyncio.sleep(e.seconds + 1)
-
-            except asyncio.CancelledError:
-                raise
-
-            except Exception:
-                logging.exception(
-                    "Parallel upload part failed: file=%s part=%s "
-                    "attempt=%s/%s",
-                    file_path.name,
-                    part_no,
-                    attempt,
-                    UPLOAD_PART_RETRIES,
-                )
-
-                if attempt >= UPLOAD_PART_RETRIES:
-                    raise
-
-                await asyncio.sleep(min(2 ** (attempt - 1), 10))
-
-        raise RuntimeError(f"上传分块最终失败: part={part_no}")
-
-    logging.info(
-        "Dynamic parallel Telegram upload: file=%s size=%s "
-        "connections=%s part_size=%s parts=%s",
-        file_path.name,
-        total_size,
-        connections,
-        part_size,
-        total_parts,
-    )
-
-    while offset_part < total_parts:
-        batch_start_part = offset_part
-        batch_count = min(
-            connections,
-            total_parts - offset_part,
-        )
-
-        # 为了让每一批的大小与“每路约 32 MiB”一致，
-        # 根据 UPLOAD_RANGE_PER_CONNECTION 计算每路应包含的 part 数。
-        parts_per_connection = max(
-            1,
-            UPLOAD_RANGE_PER_CONNECTION // part_size,
-        )
-        batch_count = min(
-            connections * parts_per_connection,
-            total_parts - offset_part,
-        )
-
-        batch_parts = list(
-            range(offset_part, offset_part + batch_count)
-        )
-
-        batch_started = time.monotonic()
-
-        # 这一批最多 connections 个 worker。
-        queue = asyncio.Queue()
-        for part_no in batch_parts:
-            queue.put_nowait(part_no)
-
-        async def worker():
-            nonlocal uploaded_bytes
-
-            while True:
-                try:
-                    part_no = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-
-                try:
-                    part_bytes = await upload_part(part_no)
-                    async with progress_lock:
-                        uploaded_bytes += part_bytes
-                finally:
-                    queue.task_done()
-
-                await update_progress()
-
-        workers = [
-            asyncio.create_task(worker())
-            for _ in range(min(connections, batch_count))
-        ]
-
-        try:
-            await asyncio.gather(*workers)
-        except asyncio.CancelledError:
-            for task in workers:
-                task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-            raise
-        except Exception:
-            for task in workers:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-            raise
-
-        batch_elapsed = max(time.monotonic() - batch_started, 0.001)
-        batch_bytes = sum(
-            min(part_size, total_size - p * part_size)
-            for p in batch_parts
-        )
-        batch_speed = batch_bytes / batch_elapsed
-
-        offset_part += batch_count
-
-        logging.info(
-            "Upload batch complete: file=%s connections=%s "
-            "parts=%s bytes=%s speed=%.2f MB/s "
-            "next_part=%s/%s",
-            file_path.name,
-            connections,
-            batch_count,
-            batch_bytes,
-            batch_speed / 1024 / 1024,
-            offset_part,
-            total_parts,
-        )
-
-        # 第一批建立参考速度。
-        if reference_speed is None:
-            reference_speed = batch_speed
-        else:
-            if batch_speed >= reference_speed * UPLOAD_SPEED_UP_RATIO:
-                new_connections = min(
-                    UPLOAD_CONNECTIONS_MAX,
-                    connections + UPLOAD_CONNECTIONS_STEP,
-                )
-                if new_connections != connections:
-                    logging.info(
-                        "Upload batch speed check: %.2f MB/s; "
-                        "increasing connections to %s",
-                        batch_speed / 1024 / 1024,
-                        new_connections,
-                    )
-                    connections = new_connections
-                reference_speed = batch_speed
-
-            elif batch_speed <= reference_speed * UPLOAD_SPEED_DOWN_RATIO:
-                new_connections = max(
-                    UPLOAD_CONNECTIONS_MIN,
-                    connections - UPLOAD_CONNECTIONS_STEP,
-                )
-                if new_connections != connections:
-                    logging.info(
-                        "Upload batch speed check: %.2f MB/s; "
-                        "decreasing connections to %s",
-                        batch_speed / 1024 / 1024,
-                        new_connections,
-                    )
-                    connections = new_connections
-                reference_speed = batch_speed
-
-            else:
-                logging.info(
-                    "Upload batch speed check: %.2f MB/s; "
-                    "keeping connections at %s",
-                    batch_speed / 1024 / 1024,
-                    connections,
-                )
-
-        await update_progress(force=True)
-
-    # 严格确认所有字节都已成功提交。
-    if uploaded_bytes != total_size:
-        raise RuntimeError(
-            f"上传总长度错误: expected={total_size} "
-            f"uploaded={uploaded_bytes}"
-        )
-
-    # 所有分块成功后强制刷新到 100%，避免停在 97.x% 的旧进度。
-    uploaded_bytes = total_size
-    await update_progress(force=True)
-
-    handle = types.InputFileBig(
-        id=file_id,
-        parts=total_parts,
-        name=file_path.name,
-    )
-
-    logging.info(
-        "Dynamic parallel Telegram upload complete: file=%s size=%s "
-        "final_connections=%s parts=%s",
-        file_path.name,
-        total_size,
-        connections,
-        total_parts,
-    )
-
-    return handle
-
-
-
-async def upload_file_with_retry(
-    file_path,
-    status_message=None,
-    file_index=1,
-    file_total=1,
-    max_retries=3,
-):
-    """
-    大文件使用真正的 Telegram SaveBigFilePart 多路分块上传。
-    小文件保持原来的 client.upload_file()。
-    """
-    file_path = Path(file_path)
-    total_size = file_size(file_path)
-
-    if total_size >= UPLOAD_PARALLEL_THRESHOLD_MB * 1024 * 1024:
-        for attempt in range(1, max_retries + 1):
-            try:
-                return await _parallel_big_upload(
-                    file_path,
-                    status_message=status_message,
-                    file_index=file_index,
-                    file_total=file_total,
-                )
-
-            except asyncio.CancelledError:
-                raise
-
-            except FloodWaitError as e:
-                logging.warning(
-                    "Upload FloodWait: file=%s wait=%ss attempt=%s/%s",
-                    file_path.name,
-                    e.seconds,
-                    attempt,
-                    max_retries,
-                )
-
-                if attempt >= max_retries:
-                    break
-
-                await asyncio.sleep(e.seconds + 1)
-
-            except Exception:
-                logging.exception(
-                    "Parallel file upload failed: file=%s attempt=%s/%s",
-                    file_path.name,
-                    attempt,
-                    max_retries,
-                )
-
-                if attempt >= max_retries:
-                    break
-
-                await asyncio.sleep(min(2 ** (attempt - 1), 30))
-
-        try:
-            await edit_status(
-                status_message,
-                f"❌ 文件上传失败\n\n"
-                f"{file_path.name}\n"
-                f"连续失败 {max_retries} 次\n"
-                f"任务结束，不再继续发送媒体组"
-            )
-        except Exception:
-            pass
-
-        return None
-
-    # 小文件：保留原上传方式。
-    for attempt in range(1, max_retries + 1):
-        started = time.monotonic()
-        last_update = [0.0]
-
-        async def progress(current, total):
-            if not status_message or not total:
-                return
-
-            now = time.monotonic()
-            if current < total and now - last_update[0] < 1.0:
-                return
-
-            elapsed = max(now - started, 0.001)
-            speed = current / elapsed
-            percent = max(0.0, min(100.0, current * 100 / total))
-            remaining = max(total - current, 0)
-            eta = remaining / speed if speed > 0 else 0
-
-            eta_text = (
-                f"{int(eta // 60)}分{int(eta % 60)}秒"
-                if eta >= 60
-                else f"{int(eta)}秒"
-            )
-
-            icon = "🎬" if is_video(file_path) else "🖼"
-            retry_text = (
-                f"\n重试：第 {attempt}/{max_retries} 次"
-                if attempt > 1 else ""
-            )
-
-            status_text = (
-                f"📤 准备媒体组：{file_index}/{file_total}\n\n"
-                f"{icon} {file_path.name}\n"
-                f"{progress_bar(percent)} {percent:5.1f}%\n"
-                f"{format_bytes(current)} / {format_bytes(total)}\n"
-                f"速度：{format_bytes(speed)}/s\n"
-                f"预计剩余：{eta_text}\n"
-                f"并行：单路（小文件）"
-                f"{retry_text}"
-            )
-
-            # 进度回调绝不能等待 Telegram 的消息编辑 RPC。
-            # 否则文件已经 100% 时，状态消息编辑卡住会把 upload_file 一起卡住。
-            asyncio.create_task(edit_status(status_message, status_text))
-            last_update[0] = now
-
-        try:
-            return await client.upload_file(
-                str(file_path),
-                file_size=total_size,
-                progress_callback=progress,
-            )
-
-        except FloodWaitError as e:
-            logging.warning(
-                "Upload FloodWait: %s seconds",
-                e.seconds,
-            )
-
-            if attempt >= max_retries:
-                break
-
-            try:
-                await edit_status(
-                    status_message,
-                    f"⏳ Telegram 限流\n"
-                    f"{file_path.name}\n"
-                    f"等待 {e.seconds} 秒后重试 "
-                    f"({attempt + 1}/{max_retries})"
-                )
-            except Exception:
-                pass
-
-            await asyncio.sleep(e.seconds + 2)
-
-        except asyncio.CancelledError:
-            raise
-
-        except Exception as e:
-            logging.exception(
-                "File upload failed: %s attempt=%s/%s",
-                file_path.name,
-                attempt,
-                max_retries,
-            )
-
-            if attempt >= max_retries:
-                try:
-                    await edit_status(
-                        status_message,
-                        f"❌ 文件上传失败\n\n"
-                        f"{file_path.name}\n"
-                        f"连续失败 {max_retries} 次\n"
-                        f"任务结束，不再继续发送媒体组"
-                    )
-                except Exception:
-                    pass
-
-                return None
-
-            wait_seconds = min(2 ** (attempt - 1), 30)
-
-            try:
-                await edit_status(
-                    status_message,
-                    f"⚠️ 上传连接中断\n\n"
-                    f"{file_path.name}\n"
-                    f"{type(e).__name__}\n"
-                    f"{wait_seconds} 秒后重试 "
-                    f"({attempt + 1}/{max_retries})"
-                )
-            except Exception:
-                pass
-
-            await asyncio.sleep(wait_seconds)
-
-    return None
-
+        await proc.communicate()
+        return proc.returncode == 0
+    except Exception:
+        return True
 
 
 async def _get_video_metadata(file_path):
-    """读取视频时长、宽、高；失败时返回安全的 Telegram 默认值。"""
+    """读取视频时长、宽、高；失败时返回安全的默认值。"""
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffprobe", "-v", "error",
@@ -3720,9 +2276,9 @@ async def _get_video_metadata(file_path):
         if proc.returncode != 0:
             logging.warning("ffprobe failed: %s", file_path)
             return 0, 1, 1
-        data=json.loads(stdout.decode("utf-8", errors="ignore"))
-        stream=(data.get("streams") or [{}])[0]
-        fmt=data.get("format") or {}
+        data = json.loads(stdout.decode("utf-8", errors="ignore"))
+        stream = (data.get("streams") or [{}])[0]
+        fmt = data.get("format") or {}
         return (
             float(fmt.get("duration") or 0),
             int(stream.get("width") or 1),
@@ -3734,7 +2290,7 @@ async def _get_video_metadata(file_path):
 
 
 async def _generate_video_thumbnail(file_path):
-    """从视频首帧生成 Telegram 视频缩略图。"""
+    """从视频首帧生成视频缩略图。"""
     file_path = Path(file_path)
     thumb_path = file_path.with_name(f"{file_path.stem}.thumb.jpg")
     try:
@@ -3761,179 +2317,331 @@ async def _generate_video_thumbnail(file_path):
         return None
 
 
+def _gif_dimensions(path):
+    """读 GIF 头逻辑屏幕宽高（小端 uint16），判不出返回 None。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(10)
+    except OSError:
+        return None
+    if len(head) < 10 or not head.startswith((b"GIF87a", b"GIF89a")):
+        return None
+    width = int.from_bytes(head[6:8], "little")
+    height = int.from_bytes(head[8:10], "little")
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+async def _build_upload_content(file_path, caption, kind=None):
+    """构造 TDLib inputMessage* 内容。
+
+    类型优先按来源消息的原始类型（kind，与 v1 口径一致：照片按照片
+    发、视频按视频发）；没有来源信息时才按文件后缀推断。只看后缀会
+    把无后缀的照片误判成文档，进而让整组相册被 TDLib 以
+    "Document can't be mixed" 拒绝（2026-12-09 真机定性）。
+    """
+    path = Path(file_path)
+    # 无后缀/.bin 先嗅探文件头补扩展名：kinds 丢失时靠它认出图片，
+    # 不再误判成无扩展名 document；kind 已知时只补名不转类型
+    # （document 型 jpg 仍按 document 发，文件名带 .jpg）。
+    if path.suffix.lower() in ("", ".bin"):
+        sniffed = sniff_image_extension(path)
+        if sniffed:
+            path = ensure_image_extension(path, sniffed)
+            if kind is None:
+                kind = "animation" if sniffed == ".gif" else "photo"
+        elif kind == "photo":
+            path = ensure_image_extension(path, ".jpg")
+    suffix = path.suffix.lower()
+
+    if kind is None:
+        if suffix in (".jpg", ".jpeg", ".png", ".webp"):
+            kind = "photo"
+        elif suffix in (".mp4", ".m4v", ".mov", ".webm"):
+            kind = "video"
+
+    if kind == "photo":
+        return make_file_content("photo", path, caption)
+
+    if kind == "video":
+        duration, width, height = await _get_video_metadata(path)
+        thumb_path = await _generate_video_thumbnail(path)
+        content = make_file_content(
+            "video", path, caption,
+            duration=int(duration), width=width, height=height,
+            thumbnail_path=str(thumb_path) if thumb_path else None,
+        )
+        if thumb_path:
+            content["_thumb_path"] = str(thumb_path)
+        return content
+
+    # gif 一律按 animation 发（真动图可自动播放）；只带 image/gif
+    # mime 的 document 客户端不自动播（2026-12-27 真机定版）。
+    if suffix == ".gif" or sniff_image_extension(path) == ".gif":
+        dims = _gif_dimensions(path)
+        return make_file_content(
+            "animation", path, caption,
+            width=dims[0] if dims else 0,
+            height=dims[1] if dims else 0)
+
+    if kind in ("audio", "animation", "voice", "video_note", "sticker"):
+        return make_file_content(kind, path, caption)
+
+    return make_file_content("document", path, caption)
+
+
+_MSG_ID_IN_NAME = re.compile(r"_msg(\d+)")
+
+
+def _derive_kinds_from_messages(files, messages):
+    """老缓存清单没存 kinds 时，按文件名里的来源消息 ID 回原消息取类型。
+
+    下载文件名统一带 _msg{消息ID}（切片分段也保留），据此逐个对回
+    来源消息的类型；对不上的文件给 None，发送时走后缀兜底。
+    """
+    by_id = {}
+    for m in messages or []:
+        try:
+            by_id[int(msg_id(m))] = msg_kind(m)
+        except Exception:
+            continue
+    kinds = []
+    for f in files:
+        found = _MSG_ID_IN_NAME.findall(Path(f).name)
+        kind = by_id.get(int(found[-1])) if found else None
+        kinds.append(kind if kind and kind != "unknown" else None)
+    return kinds
+
+
 async def upload_media_group(
     files,
     target,
     caption=None,
     status_message=None,
+    kinds=None,
+    reply_to=None,
 ):
-    """
-    阶段 1：逐个上传文件，并【立即】将其固化为 Telegram 媒体对象，防止服务器静默回收。
-    阶段 2：所有媒体固化完毕后，一次性拼装发送媒体组。
+    """把本地文件发到目标（机器人号 TDLib 上传，官方库内部分块并行）。
+
+    每批最多 10 个媒体拼成相册发送，caption 只挂在每批第一个媒体上
+    （与 v1 一致）。相册发送失败时按 ALBUM_DIAGNOSTIC_MODE 逐个单独
+    发送；普通 FloodWait 按 td_flood_retry 等待重试。
     """
     total = len(files)
-    entity = await client.get_input_entity(target)
-    ready_media = []
+    if kinds is not None and len(kinds) != total:
+        kinds = None
+    first_sent_id = None
+    target_chat_id = await resolve_chat_id(bot_td, target)
 
-    for index, file_path in enumerate(files, 1):
-        # 无后缀/.bin 先嗅探文件头补扩展名再上传：纯后缀分类认不出
-        # 图片时不再发成无扩展名 document（gif 补名后走下方 else，
-        # 带 image/gif + DocumentAttributeAnimated 真 animation）。
-        file_path = ensure_image_extension(file_path)
-        files[index - 1] = file_path
-        # 1. 物理分块上传，获取临时句柄
-        handle = await upload_file_with_retry(
-            file_path,
-            status_message=status_message,
-            file_index=index,
-            file_total=total,
-            max_retries=3,
-        )
-
-        if handle is None:
-            raise RuntimeError(f"上传失败：{Path(file_path).name}")
-
-        # 2. 拿到句柄后，立刻调用 UploadMediaRequest 固化
-        path = Path(file_path)
-        suffix = path.suffix.lower()
-
-        if status_message:
-            try:
-                await edit_status(status_message, f"✅ {path.name} 上传完毕\n正在向 Telegram 固化媒体数据...")
-            except Exception:
-                pass
-
-        try:
-            if suffix in (".jpg", ".jpeg", ".png", ".webp"):
-                uploaded = types.InputMediaUploadedPhoto(file=handle)
-                uploaded_result = await client(functions.messages.UploadMediaRequest(peer=entity, media=uploaded))
-                fm = utils.get_input_media(uploaded_result.photo)
-                logging.info("Album media debug: file=%s handle=%s result=%s photo=%s fm=%s", path.name, type(handle).__name__, type(uploaded_result).__name__, type(getattr(uploaded_result, "photo", None)).__name__, type(fm).__name__)
-
-            elif suffix in (".mp4", ".m4v", ".mov", ".webm"):
-                duration, width, height = await _get_video_metadata(path)
-                attributes = [
-                    types.DocumentAttributeFilename(file_name=path.name),
-                    types.DocumentAttributeVideo(
-                        duration=duration,
-                        w=width,
-                        h=height,
-                        supports_streaming=True,
-                    ),
-                ]
-                thumb_path = await _generate_video_thumbnail(path)
-                thumb_handle = None
-                try:
-                    if thumb_path:
-                        thumb_handle = await client.upload_file(str(thumb_path))
-                    uploaded = types.InputMediaUploadedDocument(
-                        file=handle,
-                        thumb=thumb_handle,
-                        mime_type="video/mp4",
-                        attributes=attributes,
-                        force_file=False,
-                        nosound_video=True,
-                    )
-                    uploaded_result = await client(functions.messages.UploadMediaRequest(peer=entity, media=uploaded))
-                finally:
-                    if thumb_path:
-                        try:
-                            thumb_path.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                fm = utils.get_input_media(uploaded_result.document, supports_streaming=True)
-                logging.info("Album media debug: file=%s handle=%s result=%s document=%s fm=%s", path.name, type(handle).__name__, type(uploaded_result).__name__, type(getattr(uploaded_result, "document", None)).__name__, type(fm).__name__)
-
-            else:
-                _img_mime = {
-                    ".gif": "image/gif",
-                    ".jpg": "image/jpeg",
-                    ".jpeg": "image/jpeg",
-                    ".png": "image/png",
-                    ".webp": "image/webp",
-                }.get(suffix, "application/octet-stream")
-                uploaded = types.InputMediaUploadedDocument(
-                    file=handle,
-                    mime_type=_img_mime,
-                    # .gif 在此带 DocumentAttributeAnimated，成为
-                    # 可自动播放的真 animation，不是普通文件。
-                    attributes=_build_document_attributes(path, types),
-                    force_file=(_img_mime == "application/octet-stream"),
-                )
-                uploaded_result = await client(functions.messages.UploadMediaRequest(peer=entity, media=uploaded))
-                fm = utils.get_input_media(uploaded_result.document)
-                logging.info("Album media debug: file=%s handle=%s result=%s document=%s fm=%s", path.name, type(handle).__name__, type(uploaded_result).__name__, type(getattr(uploaded_result, "document", None)).__name__, type(fm).__name__)
-
-            ready_media.append(fm)
-
-        except FloodWaitError as e:
-            logging.warning("固化媒体时触发 FloodWait，等待 %s 秒", e.seconds)
-            await asyncio.sleep(e.seconds + 1)
-            raise RuntimeError(f"媒体数据固化被限流中断，请重试 ({e})") from e
-        except Exception as e:
-            raise RuntimeError(f"媒体数据固化失败：{path.name} ({e})") from e
-
-    # 3. 所有媒体固化完毕，开始执行严谨的 Album 拼装
     if status_message:
         try:
-            await edit_status(status_message, f"📦 {total} 个媒体已安全固化\n正在发送媒体组...")
+            await edit_status(
+                status_message,
+                f"📤 正在上传 {total} 个媒体到目标...")
         except Exception:
             pass
 
-    for chunk_start in range(0, len(ready_media), 10):
-        chunk_media = ready_media[chunk_start:chunk_start + 10]
-        multi_media = []
-
-        for index, media_item in enumerate(chunk_media):
-            msg = caption if caption and index == 0 else ""
-            multi_media.append(
-                types.InputSingleMedia(
-                    media=media_item,
-                    random_id=secrets.randbits(63),
-                    message=msg,
-                )
-            )
-
-        logging.info("Native SendMultiMedia START: target=%s count=%s files=%s", target, len(chunk_media), [Path(f).name for f in files[chunk_start:chunk_start + 10]])
-
+    for chunk_start in range(0, total, 10):
+        chunk_files = files[chunk_start:chunk_start + 10]
+        contents = []
+        thumb_paths = []
         try:
-            result = await client(functions.messages.SendMultiMediaRequest(peer=entity, multi_media=multi_media))
-            logging.info("Native SendMultiMedia RETURNED: target=%s count=%s result=%s", target, len(chunk_media), type(result).__name__)
+            for index, file_path in enumerate(chunk_files):
+                item_caption = caption if index == 0 else ""
+                kind = kinds[chunk_start + index] if kinds else None
+                content = await _build_upload_content(
+                    file_path, item_caption or "", kind=kind)
+                thumb = content.pop("_thumb_path", None)
+                if thumb:
+                    thumb_paths.append(thumb)
+                contents.append(content)
 
-        except Exception as album_error:
-            logging.exception("Album SendMultiMedia FAILED: %s", album_error)
+            # 上传进度可视化：与下载同一套展示（文件名/进度条/速度/
+            # 预计剩余），刷新节奏照旧（1 秒采样、状态编辑节流不变）。
+            up_state = {"uploaded": 0, "total": 0, "index": 0}
 
-            if ALBUM_DIAGNOSTIC_MODE:
-                logging.error("Album diagnostic fallback START: count=%s", len(chunk_media))
-                single_errors = []
+            def _on_progress(uploaded, total_bytes, active):
+                up_state["uploaded"] = uploaded
+                up_state["total"] = total_bytes
+                up_state["index"] = active
 
-                for index, media_item in enumerate(chunk_media):
-                    file_name = Path(files[chunk_start + index]).name
-                    logging.info("Single Send START: index=%s file=%s type=%s", index + 1, file_name, type(media_item).__name__)
-
+            async def _upload_watch():
+                started = time.monotonic()
+                while True:
+                    await asyncio.sleep(1.0)
+                    if not status_message:
+                        continue
+                    uploaded = up_state["uploaded"]
+                    total_bytes = up_state["total"]
+                    if not total_bytes:
+                        continue
+                    elapsed = max(time.monotonic() - started, 0.001)
+                    speed = uploaded / elapsed
+                    percent = max(0.0, min(100.0, uploaded * 100 / total_bytes))
+                    remaining = max(total_bytes - uploaded, 0)
+                    eta = remaining / speed if speed > 0 else 0
+                    eta_text = (
+                        f"{int(eta // 60)}分{int(eta % 60)}秒"
+                        if eta >= 60 else f"{int(eta)}秒"
+                    )
+                    idx = min(up_state["index"], len(chunk_files) - 1)
+                    name = Path(chunk_files[idx]).name
+                    icon = "🎬" if is_video(chunk_files[idx]) else "📤"
                     try:
-                        single_result = await client(functions.messages.SendMediaRequest(
-                            peer=entity,
-                            media=media_item,
-                            message=caption if caption and index == 0 else ""
-                        ))
-                        logging.info("Single Send OK: index=%s file=%s result=%s", index + 1, file_name, type(single_result).__name__)
+                        await edit_status(
+                            status_message,
+                            f"📤 上传 {chunk_start + idx + 1}/{total} | 🤖Bot\n\n"
+                            f"{icon} {name}\n"
+                            f"{progress_bar(percent)} {percent:5.1f}%\n"
+                            f"{format_bytes(uploaded)} / {format_bytes(total_bytes)}\n"
+                            f"速度：{format_bytes(speed)}/s\n"
+                            f"预计剩余：{eta_text}")
+                    except Exception:
+                        pass
+
+            async def _send_chunk():
+                if len(contents) == 1:
+                    return [await bot_td.send_content(
+                        target_chat_id, contents[0],
+                        reply_to_message_id=reply_to,
+                        progress_cb=_on_progress)]
+                res = await bot_td.send_album(
+                    target_chat_id, contents,
+                    reply_to_message_id=reply_to)
+                sent_messages = res.get("messages") or []
+                stop = bot_td.track_uploads(sent_messages, _on_progress)
+                try:
+                    # 逐个收集结果：整组可能部分成功、部分失败
+                    # （Group send failed），成功的不能重发，
+                    # 只把失败的单独补发，避免残缺组+重复组。
+                    results = await asyncio.gather(
+                        *(bot_td.wait_message_sent(m)
+                          for m in sent_messages),
+                        return_exceptions=True)
+                finally:
+                    stop()
+                waited = []
+                failed_indexes = []
+                for i, r in enumerate(results):
+                    if isinstance(r, Exception):
+                        failed_indexes.append(i)
+                        logging.warning(
+                            "Album item FAILED: file=%s error=%s",
+                            chunk_files[i] if i < len(chunk_files) else i,
+                            r)
+                    else:
+                        waited.append(r)
+                # 整组失败里只要有 FloodWait，优先抛它：
+                # td_flood_retry 会等够秒数后整组重发，而不是降级单发。
+                flood_errors = [
+                    results[i] for i in failed_indexes
+                    if isinstance(results[i], TdError)
+                    and results[i].is_flood
+                ]
+                if flood_errors and not waited:
+                    raise flood_errors[0]
+                if failed_indexes and len(failed_indexes) < len(results):
+                    # 部分成功：单独补发拼不回媒体组。先删掉已进
+                    # 频道的残缺组，再整组重发，保持媒体组形态。
+                    # 删除前校验：只删本批成功消息、且属于目标频道，
+                    # 数量必须小于本批总数，任一不符就不删、改补发。
+                    delete_ids = [
+                        msg_id(m) for m in waited
+                        if int(m.get("chat_id") or 0) == int(target_chat_id)
+                        and msg_id(m) > 0
+                    ]
+                    try:
+                        if not delete_ids or len(delete_ids) != len(waited) \
+                                or len(delete_ids) >= len(contents):
+                            raise RuntimeError(
+                                f"删除校验不通过: ids={delete_ids}")
+                        await bot_td.delete_messages(
+                            target_chat_id, delete_ids)
+                        logging.warning(
+                            "Album partial: 已删残缺组 ids=%s，整组重发",
+                            delete_ids)
+                    except Exception:
+                        logging.exception(
+                            "Album partial: 删除残缺组失败，改为补发")
+                        for i in failed_indexes:
+                            sent_one = await td_flood_retry(
+                                lambda c=contents[i]: bot_td.send_content(
+                                    target_chat_id, c,
+                                    reply_to_message_id=reply_to,
+                                    progress_cb=_on_progress),
+                                attempts=3,
+                                what="上传",
+                            )
+                            waited.append(sent_one)
+                        return waited
+                    if flood_errors:
+                        raise flood_errors[0]
+                    raise results[failed_indexes[0]]
+                if failed_indexes:
+                    raise results[failed_indexes[0]]
+                return waited
+
+            watcher = (asyncio.ensure_future(_upload_watch())
+                       if status_message else None)
+            try:
+                chunk_sent = None
+                for attempt in range(1, 4):
+                    try:
+                        chunk_sent = await _send_chunk()
+                        break
+                    except TdError as e:
+                        if attempt >= 3:
+                            raise
+                        wait = ((e.flood_seconds() or 5) + 1
+                                if e.is_flood else 5)
+                        logging.warning(
+                            "Album send retry %s/3: 等待 %s 秒 (%s)",
+                            attempt, wait, e)
+                        await asyncio.sleep(wait)
+                if chunk_sent and first_sent_id is None:
+                    first_sent_id = msg_id(chunk_sent[0])
+            except Exception as album_error:
+                logging.exception("Album send FAILED: %s", album_error)
+                if not ALBUM_DIAGNOSTIC_MODE:
+                    raise
+                # 诊断回退：逐个单独发送，定位坏文件；全部成功则视为成功。
+                single_errors = []
+                for index, content in enumerate(contents):
+                    try:
+                        sent_one = await td_flood_retry(
+                            lambda c=content: bot_td.send_content(
+                                target_chat_id, c,
+                                reply_to_message_id=reply_to,
+                                progress_cb=_on_progress),
+                            attempts=3,
+                            what="上传",
+                        )
+                        if sent_one is not None and first_sent_id is None:
+                            first_sent_id = msg_id(sent_one)
                     except Exception as single_error:
-                        single_errors.append((file_name, single_error))
-                        logging.exception("Single Send FAILED: index=%s file=%s error=%s", index + 1, file_name, single_error)
-
-                logging.error("Album diagnostic fallback END: success=%s failed=%s", len(chunk_media) - len(single_errors), len(single_errors))
-
+                        single_errors.append(
+                            (Path(chunk_files[index]).name, single_error))
+                        logging.exception(
+                            "Single send FAILED: file=%s error=%s",
+                            chunk_files[index], single_error)
                 if single_errors:
                     raise album_error
-                continue
-
-            raise
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
+        finally:
+            for thumb in thumb_paths:
+                try:
+                    Path(thumb).unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     if status_message:
-        asyncio.create_task(edit_status(status_message, f"📦 媒体组发送完成\n{len(files)} 个媒体"))
+        asyncio.create_task(edit_status(
+            status_message, f"📦 媒体组发送完成\n{total} 个媒体"))
 
-    return True
+    return first_sent_id
 
 # ============================================================
 # 媒体组处理
@@ -3952,7 +2660,31 @@ def _caption_with_name(caption, custom_name):
     return custom_name[:1024]
 
 
-async def process_album(messages, target, task_dir, status_message=None, source_peer=None, custom_name=None):
+# @ 前面不能是字母/数字/下划线，避免误伤邮箱（abc@gmail.com）这类写法。
+_MENTION_RE = re.compile(r"(?<![0-9A-Za-z_])@[A-Za-z0-9_]{3,}")
+
+
+def clean_caption(text):
+    """清洗转存说明：只删 @ 提及，网址和文字描述都留着。
+
+    2026-12-09 用户要求删说明里 @ 之类的链接；2026-12-10 明确
+    “只删 @、文字描述留着”——网址不删。只有真删掉过 @、且删完
+    只剩标点/符号的行才整行去掉（纯符号/表情行不含 @，不动）；
+    多余空行合并。-n 自定义名在清洗后才附加，不受影响。
+    """
+    if not text:
+        return text
+    out_lines = []
+    for line in text.split("\n"):
+        cleaned, n = _MENTION_RE.subn("", line)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+        if n and not re.search(r"[0-9A-Za-z\u4e00-\u9fff]", cleaned):
+            continue  # 这一行原本只有 @ 提及，删完只剩残渣，整行去掉
+        out_lines.append(cleaned)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
+
+
+async def process_album(messages, target, task_dir, status_message=None, source_peer=None, custom_name=None, source_client=None, reply_to=None):
     task_dir = Path(task_dir)
     task_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3960,8 +2692,8 @@ async def process_album(messages, target, task_dir, status_message=None, source_
 
     # 只处理媒体消息，并按 Telegram message ID 保持原始媒体组顺序。
     messages = sorted(
-        (m for m in messages if getattr(m, "media", None)),
-        key=lambda m: m.id,
+        (m for m in messages if msg_has_media(m)),
+        key=msg_id,
     )
     if not messages:
         return 0
@@ -3974,18 +2706,17 @@ async def process_album(messages, target, task_dir, status_message=None, source_
             status_message=status_message,
             index=len(downloaded) + 1,
             total_files=len(messages),
+            source_client=source_client,
+            source_peer=source_peer,
         )
 
         if not path or not Path(path).is_file() or Path(path).stat().st_size <= 0:
             raise RuntimeError(
-                f"媒体组下载不完整：message_id={message.id}，未生成有效文件；"
+                f"媒体组下载不完整：message_id={msg_id(message)}，未生成有效文件；"
                 "不会将该媒体组登记为 ready 缓存。"
             )
 
         downloaded.append((message, path))
-
-        # 不在下载过程中因为缓存瞬时超过上限而中止任务。
-        # MAX_CACHE_GB 仅作为新任务建立时的最后容量保底，由 ensure_cache_room() 处理。
 
     if not downloaded:
         return 0
@@ -3994,20 +2725,23 @@ async def process_album(messages, target, task_dir, status_message=None, source_
     caption = None
 
     for message, _ in downloaded:
-        text = getattr(message, "message", None)
+        text = msg_caption(message)
 
         if text:
             caption = text
             break
 
-    caption = _caption_with_name(caption, custom_name)
+    caption = _caption_with_name(clean_caption(caption), custom_name)
 
     output_files = []
+    output_kinds = []
     set_job_stage("切片")
 
-    for index, (_, path) in enumerate(downloaded):
+    for index, (message, path) in enumerate(downloaded):
+        kind = msg_kind(message)
         if file_size(path) <= SPLIT_SIZE_MB * 1024 * 1024:
             output_files.append(path)
+            output_kinds.append(kind)
             continue
 
         if not is_video(path):
@@ -4025,43 +2759,63 @@ async def process_album(messages, target, task_dir, status_message=None, source_
         )
 
         output_files.extend(parts)
+        output_kinds.extend([kind] * len(parts))
 
     # 下载/切片全部完成后立即登记为“可复用缓存”。
     # 即使后面的上传被取消，这些完整文件也会保留，下一次任务可直接复用。
     rel_files = [str(Path(x).resolve().relative_to(task_dir.resolve())) for x in output_files]
-    _write_manifest(task_dir, {
+    manifest_data = {
         "version": 1,
         "ready": True,
         "peer": str(source_peer),
-        "message_ids": [int(m.id) for m in messages],
+        "message_ids": [int(msg_id(m)) for m in messages],
         "output_files": rel_files,
+        "kinds": output_kinds,
         "created_at": time.time(),
         "last_used": time.time(),
         "use_count": 0,
         "miss_count": 0,
-    })
+    }
+    _write_manifest(task_dir, manifest_data)
 
     set_job_stage("上传")
+    manifest_data["sending_job_id"] = CURRENT_JOB_ID.get()
+    manifest_data["sending_target"] = str(target)
+    _write_manifest(task_dir, manifest_data)
 
     # Telegram album 每批最多 10 个媒体。
     # 大视频被切成多个 part 后，可能自然变成多个 album。
-    await upload_media_group(
+    first_sent_id = await upload_media_group(
         output_files,
         target,
         caption=caption,
         status_message=status_message,
+        kinds=output_kinds,
+        reply_to=reply_to,
     )
 
-    return len(downloaded)
+    manifest_data["sent_job_id"] = CURRENT_JOB_ID.get()
+    if first_sent_id:
+        # 记住主贴在目标里的消息 ID：命中缓存重跑时，
+        # 评论仍能按这个锚点分层发进目标讨论群。
+        manifest_data["sent_post"] = {
+            "target": str(target), "id": first_sent_id}
+    _write_manifest(task_dir, manifest_data)
+
+    return len(downloaded), first_sent_id
+
 
 # ============================================================
 # 区间批量转发（个人号原生转发：不下载、不上传，服务器内部复制）
 #
-# 仅适用于未限制转发的频道。主贴按 50 条一批打包转发，相册不拆；
+# 仅适用于未限制转发的频道。主贴按 10 条一批打包转发，相册不拆；
 # 带评论的主贴单独转发，再把评论区媒体转发到目标频道该帖的评论区。
-# 进度存 range_state.json，/stop 后可用 /resume 断点续转。
+# 进度存 range_state.json，/pauserange 后可用 /resume 断点续转。
+#
+#
+# 批 10 条、批间 30 秒、每 200 条冷却 180 秒、FloodWait 立即停任务
+# 保进度（2026-11-30 批量转发致个人号受限、频道下架的教训）。
 # ============================================================
-# >>> 修改开始：区间批量转发
 RANGE_STATE_FILE = BASE_DIR / "range_state.json"
 RANGE_BATCH_SIZE = 10
 RANGE_BATCH_INTERVAL = 30
@@ -4070,6 +2824,15 @@ RANGE_COOLDOWN_SECONDS = 180
 
 range_running = False
 range_cancel_event = asyncio.Event()
+range_discard_state = False
+
+
+class RangeFloodError(Exception):
+    """区间转发撞 FloodWait：立即停任务保进度，不等待重试。"""
+
+    def __init__(self, seconds):
+        super().__init__(f"FloodWait {seconds}s")
+        self.seconds = seconds
 
 
 def save_range_state(state):
@@ -4095,45 +2858,41 @@ def clear_range_state():
 
 
 async def safe_forward_batch(src_peer, msg_ids, dst_peer, top_msg_id=None):
-    """个人号原生批量转发一批消息。
+    """个人号批量复制转发一批消息，不带原发送者引用。
 
-    FloodWait 时直接抛出，由主流程停任务、保存进度并报告，不再自动
-    等待重试，避免限流升级；其他异常整批放弃并返回 None。
-    成功返回 Telegram 的 Updates 结果。
+    FloodWait 时直接抛 RangeFloodError，由主流程停任务、保存进度并
+    报告，不自动等待重试，避免限流升级；其他异常整批放弃并返回 None。
+    成功返回 TDLib 发出的 message 列表。
     """
     if not msg_ids:
         return None
-    while True:
-        try:
-            return await user_client(
-                functions.messages.ForwardMessagesRequest(
-                    from_peer=src_peer,
-                    id=list(msg_ids),
-                    to_peer=dst_peer,
-                    drop_author=True,
-                    top_msg_id=top_msg_id,
-                )
-            )
-        except FloodWaitError:
+    try:
+        return await user_td.forward_messages(
+            dst_peer,
+            src_peer,
+            list(msg_ids),
+            send_copy=True,
+            message_thread_id=top_msg_id,
+        )
+    except TdError as e:
+        if e.is_flood:
             logging.warning(
                 "Range forward FloodWait: stopping instead of waiting"
             )
-            raise
-        except Exception:
-            logging.exception(
-                "Range forward batch failed: %s-%s",
-                msg_ids[0],
-                msg_ids[-1],
-            )
-            return None
+            raise RangeFloodError(e.flood_seconds() or 0) from e
+        logging.exception(
+            "Range forward batch failed: %s-%s",
+            msg_ids[0],
+            msg_ids[-1],
+        )
+        return None
 
 
-def extract_forwarded_id(updates):
-    """从 ForwardMessagesRequest 的返回里取新消息 ID（目标频道里的帖子 ID）。"""
-    for upd in getattr(updates, "updates", []) or []:
-        msg = getattr(upd, "message", None)
-        if msg is not None and getattr(msg, "id", None):
-            return msg.id
+def extract_forwarded_id(sent_messages):
+    """从转发返回里取新消息 ID（目标频道里的帖子 ID，通用编号）。"""
+    for msg in sent_messages or []:
+        if msg and msg.get("id"):
+            return msg_id(msg)
     return None
 
 
@@ -4149,15 +2908,9 @@ async def fetch_comment_media_messages(src_peer, root_msg_id):
     if discussion_peer is None or anchor_id is None:
         return None, []
 
-    messages = []
-    async for msg in user_client.iter_messages(
-        discussion_peer,
-        reply_to=anchor_id,
-    ):
-        if msg and msg.media:
-            messages.append(msg)
-
-    messages.sort(key=lambda m: m.id)
+    thread_messages = await fetch_thread_media(
+        discussion_peer, anchor_id, user_td)
+    messages = [m for m in thread_messages if msg_has_media(m)]
     return discussion_peer, messages
 
 
@@ -4167,25 +2920,12 @@ def pack_comment_chunks(messages):
     媒体组只要和别的消息混在同一次转发里，到目标那边就会散成单条，
     所以每个媒体组必须独占一次转发请求。
     """
-    units = []
-    current = []
-    current_gid = None
-    for msg in messages:
-        gid = getattr(msg, "grouped_id", None)
-        if gid and gid == current_gid:
-            current.append(msg)
-            continue
-        if current:
-            units.append(current)
-        current = [msg]
-        current_gid = gid
-    if current:
-        units.append(current)
+    units = group_albums(messages)
 
     chunks = []
     chunk = []
     for unit in units:
-        unit_ids = [m.id for m in unit]
+        unit_ids = [msg_id(m) for m in unit]
         if len(unit_ids) > 1:
             # 媒体组单独成批，不和任何其他消息混转。
             if chunk:
@@ -4202,12 +2942,40 @@ def pack_comment_chunks(messages):
     return chunks
 
 
+_RANGE_SERVICE_TYPES = {
+    "messageChatAddMembers", "messageChatDeleteMember",
+    "messageChatChangeTitle", "messageChatChangePhoto",
+    "messageChatDeletePhoto", "messageChatUpgradeTo",
+    "messageChatUpgradeFrom", "messagePinMessage",
+    "messageBasicGroupChatCreate", "messageSupergroupChatCreate",
+    "messageChatSetTheme", "messageChatSetMessageAutoDeleteTime",
+    "messageContactRegistered", "messageProximityAlertTriggered",
+}
+
+
+def _range_message_skippable(message):
+    """与 v1 一致：服务消息、以及既无文字又无媒体的消息跳过。"""
+    content = message.get("content") or {}
+    ctype = content.get("@type")
+    if ctype in _RANGE_SERVICE_TYPES:
+        return True
+    if msg_has_media(message):
+        return False
+    if ctype == "messageText":
+        return not ((content.get("text") or {}).get("text") or "").strip()
+    return True
+
+
 async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments, status_message):
     """区间批量转发主流程。进度持续写入 RANGE_STATE_FILE，支持 /resume。"""
-    global range_running
+    global range_running, range_discard_state
 
     range_cancel_event.clear()
+    range_discard_state = False
     range_running = True
+
+    src_chat = await resolve_chat_id(user_td, src_peer)
+    dst_chat = await resolve_chat_id(user_td, dst_peer)
 
     state = {
         "src": src_peer,
@@ -4237,7 +3005,7 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
         nonlocal pending_ids, processed_since_cool
         if not pending_ids:
             return
-        sent = await safe_forward_batch(src_peer, pending_ids, dst_peer)
+        sent = await safe_forward_batch(src_chat, pending_ids, dst_chat)
         if sent is None:
             logging.error(
                 "Range forward batch lost: %s-%s",
@@ -4258,14 +3026,14 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
             )
             await asyncio.sleep(RANGE_COOLDOWN_SECONDS)
 
-    async def forward_comments(unit_ids, sent_updates):
+    async def forward_comments(unit_ids, sent_messages):
         """把带评论主贴的评论区媒体转发到目标频道对应帖子的评论区。"""
-        new_post_id = extract_forwarded_id(sent_updates)
+        new_post_id = extract_forwarded_id(sent_messages)
         if new_post_id is None:
             return
         try:
             disc_peer, comment_messages = await fetch_comment_media_messages(
-                src_peer,
+                src_chat,
                 unit_ids[0],
             )
         except Exception:
@@ -4275,11 +3043,11 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
             return
 
         # 目标频道有讨论群时转发进评论区；没有时直接发到目标频道。
-        dest_peer = dst_peer
+        dest_peer = dst_chat
         dest_top = None
         try:
             target_disc_peer, mirror_id = await resolve_discussion_peer(
-                dst_peer,
+                dst_chat,
                 new_post_id,
             )
         except Exception:
@@ -4301,14 +3069,10 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
         nonlocal processed_since_cool
         if not unit:
             return
-        unit_ids = [m.id for m in unit]
+        unit_ids = [msg_id(m) for m in unit]
         has_replies = (
             not skip_comments
-            and any(
-                getattr(m, "replies", None)
-                and getattr(m.replies, "replies", 0) > 0
-                for m in unit
-            )
+            and any(msg_reply_count(m) > 0 for m in unit)
         )
         is_album = len(unit_ids) > 1
         if not has_replies and not is_album:
@@ -4320,7 +3084,7 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
         # 带评论的主贴、以及媒体组：单独转发。
         # 媒体组和别的帖子混在同一次转发里会被拆成单条，必须独占一次转发。
         await flush_pending()
-        sent = await safe_forward_batch(src_peer, unit_ids, dst_peer)
+        sent = await safe_forward_batch(src_chat, unit_ids, dst_chat)
         state["last_id"] = unit_ids[-1]
         state["done_count"] = int(state.get("done_count", 0)) + len(unit_ids)
         processed_since_cool += len(unit_ids)
@@ -4330,54 +3094,97 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
         await asyncio.sleep(RANGE_BATCH_INTERVAL)
 
     try:
-        iter_kwargs = {
-            "min_id": int(state["last_id"]),
-            "reverse": True,
-        }
-        if end_id is not None:
-            iter_kwargs["max_id"] = end_id + 1
+        # 终点为 end 时先取源会话最新一条消息的 ID 作为实际上限。
+        latest_id = end_id
+        if latest_id is None:
+            history = await user_td.get_chat_history(src_chat, 0, 1)
+            if not history:
+                await edit_status(status_message, "❌ 源会话没有可转发的消息。")
+                return
+            latest_id = max(msg_id(m) for m in history if m)
 
         cur_album = []
         cur_gid = None
 
+        # 用精确 ID 分段读取（每段 100 个 ID），与 v1“不拉历史”的口径一致；
+        # 段内按 ID 正序处理，媒体组跨段时用 cur_album 暂存拼接。
+        cur = int(state["last_id"]) + 1
         try:
-            async for msg in user_client.iter_messages(src_peer, **iter_kwargs):
+            while cur <= latest_id:
                 if range_cancel_event.is_set():
                     await flush_pending()
-                    await edit_status(
-                        status_message,
-                        "⏸ 区间转发已暂停，发送 /resume 继续。",
-                    )
+                    if range_discard_state:
+                        clear_range_state()
+                        await edit_status(
+                            status_message,
+                            "🛑 区间转发已取消，进度已清空。",
+                        )
+                    else:
+                        await edit_status(
+                            status_message,
+                            "⏸ 区间转发已暂停，发送 /resume 继续。",
+                        )
                     return
 
-                if not msg or isinstance(msg, types.MessageService):
-                    continue
-                if not msg.message and not msg.media:
-                    continue
+                batch_end = min(cur + 99, latest_id)
+                batch = await user_td.get_messages(
+                    src_chat, list(range(cur, batch_end + 1)))
+                cur = batch_end + 1
 
-                if msg.grouped_id:
-                    if msg.grouped_id == cur_gid:
-                        cur_album.append(msg)
+                for msg in batch:
+                    if range_cancel_event.is_set():
+                        if cur_album:
+                            await handle_unit(cur_album)
+                            cur_album = []
+                            cur_gid = None
+                        await flush_pending()
+                        if range_discard_state:
+                            clear_range_state()
+                            await edit_status(
+                                status_message,
+                                "🛑 区间转发已取消，进度已清空。",
+                            )
+                        else:
+                            await edit_status(
+                                status_message,
+                                "⏸ 区间转发已暂停，发送 /resume 继续。",
+                            )
+                        return
+
+                    if not msg or _range_message_skippable(msg):
+                        continue
+
+                    gid = msg_grouped_id(msg)
+                    if gid:
+                        if gid == cur_gid:
+                            cur_album.append(msg)
+                        else:
+                            if cur_album:
+                                await handle_unit(cur_album)
+                            cur_album = [msg]
+                            cur_gid = gid
                     else:
                         if cur_album:
                             await handle_unit(cur_album)
-                        cur_album = [msg]
-                        cur_gid = msg.grouped_id
-                else:
-                    if cur_album:
-                        await handle_unit(cur_album)
-                        cur_album = []
-                        cur_gid = None
-                    await handle_unit([msg])
+                            cur_album = []
+                            cur_gid = None
+                        await handle_unit([msg])
 
-                if int(state.get("done_count", 0)) - last_report >= 200:
-                    last_report = int(state["done_count"])
-                    await edit_status(
-                        status_message,
-                        "🚀 区间批量转发中...\n"
-                        f"• 已转发：{state['done_count']} 条",
-                    )
-        except FloodWaitError as e:
+                    if int(state.get("done_count", 0)) - last_report >= 200:
+                        last_report = int(state["done_count"])
+                        await edit_status(
+                            status_message,
+                            "🚀 区间批量转发中...\n"
+                            f"• 已转发：{state['done_count']} 条",
+                        )
+        except RangeFloodError as e:
+            if range_discard_state:
+                clear_range_state()
+                await edit_status(
+                    status_message,
+                    "🛑 区间转发已取消，进度已清空。",
+                )
+                return
             save_range_state(state)
             await edit_status(
                 status_message,
@@ -4399,18 +3206,16 @@ async def run_range_forward(src_peer, dst_peer, start_id, end_id, skip_comments,
     finally:
         range_running = False
 
-# <<< 修改结束
 
 
 # ============================================================
 # 媒体直链下载转发（m3u8 / mpd / 视频直链 / 图片直链）
 #
-# 收到媒体直链后：m3u8 用 ffmpeg 整体拉流（失败时逐分片拼接），mpd
-# 与视频文件直链用 yt-dlp 下载最高画质并合并为 mp4，图片直链直接
-# 下载，最后走 upload_media_group 发到目标频道（视频自动带封面图，
-# 超过 SPLIT_SIZE_MB 的视频自动切片）。链接后加 -n 名字可手动命名。
+# 收到媒体直链后：m3u8/mpd/视频文件直链用 yt-dlp 下载并合并为
+# mp4，图片直链直接下载，最后走 upload_media_group 发到目标频道
+# （视频自动带封面图，超过 SPLIT_SIZE_MB 的视频自动切片）。
+# 链接后加 -n 名字可手动命名。本节与客户端无关。
 # ============================================================
-# >>> 修改开始：媒体直链下载转发
 MEDIA_URL_RE = re.compile(
     r"https?://[^\s<>\"']+?\.(?:m3u8|mpd|mp4|webm|mkv|flv|mov|m4v|jpg|jpeg|png|webp)(?:\?[^\s<>\"']*)?",
     re.IGNORECASE,
@@ -4420,7 +3225,7 @@ MEDIA_FILE_SUFFIXES = (
     ".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".flv", ".mov", ".m4v",
 ) + MEDIA_IMAGE_SUFFIXES
 YTDLP_FORMATS = ("bv*+ba/best", "best")
-from urllib.parse import urljoin
+from urllib.parse import unquote
 
 
 def extract_media_urls(text):
@@ -4438,7 +3243,29 @@ def _media_url_suffix(url):
     return Path(url.split("?", 1)[0]).suffix.lower()
 
 
-# >>> 修改开始：网页链接（yt-dlp 站点提取）
+# 直链网址自带的文件名太通用时不当名字用（没有信息量）
+_URL_NAME_STOPLIST = {
+    "media", "video", "index", "playlist", "stream", "file", "download",
+}
+
+
+def _name_from_url(url):
+    """直链自带文件名时取它当名字（URL 解码、去掉扩展名）。
+
+    网址最后一段是文件名时用它的主干；没有文件名、或主干是
+    media/index 这类通用词时返回 None（说明留空）。
+    """
+    raw = url.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    name = unquote(raw.rsplit("/", 1)[-1]).strip()
+    if not name:
+        return None
+    stem = Path(name).stem.strip()
+    if not stem or stem.lower() in _URL_NAME_STOPLIST:
+        return None
+    return stem[:200]
+
+
+# 网页链接（yt-dlp 站点提取）
 WEB_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 
@@ -4463,7 +3290,6 @@ def extract_web_urls(text):
         seen.add(url)
         urls.append(url)
     return urls
-# <<< 修改结束
 
 
 async def download_image_url(url, dest_dir):
@@ -4487,318 +3313,363 @@ async def download_image_url(url, dest_dir):
     return dest
 
 
-HLS_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+_YTDLP_PROGRESS_RE = re.compile(
+    r"\[download\]\s+(?:([\d.]+)% of ~?\s*([\d.]+\s*[KMGT]?i?B)"
+    r"|([\d.]+\s*[KMGT]?i?B))"
+    r"(?: at\s+([\d.]+\s*[KMGT]?i?B/s))?"
+    r"(?: ETA (\d+:\d+(?::\d+)?))?"
 )
 
 
-async def _run_media_cmd(cmd):
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        return 127, f"命令不存在：{cmd[0]}"
-    _, stderr = await proc.communicate()
-    return proc.returncode, stderr.decode("utf-8", errors="ignore").strip()
+def _ytdlp_progress_text(line):
+    """把 yt-dlp 的一行下载进度转成状态文本，解析不了返回 None。"""
+    match = _YTDLP_PROGRESS_RE.search(line)
+    if not match:
+        return None
+    percent, total, downloaded, speed, eta = match.groups()
+    speed = speed.replace("iB", "B") if speed else None
+    if percent is not None:
+        text = f"{progress_bar(float(percent))} {float(percent):.1f}%"
+        if total:
+            text += f"（共 {total.replace('iB', 'B')}）"
+    elif downloaded:
+        text = f"已下 {downloaded.replace('iB', 'B')}"
+    else:
+        return None
+    if speed:
+        text += f"\n速度 {speed}"
+    if eta:
+        text += f" · 剩余 {eta}"
+    return text
 
 
-async def _fetch_playlist_text(url):
-    proc = await asyncio.create_subprocess_exec(
-        "curl", "-fsSL", "-A", HLS_UA, url,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(
-            "播放列表获取失败："
-            + stderr.decode("utf-8", errors="ignore").strip()[-200:]
-        )
-    return stdout.decode("utf-8", errors="ignore")
+_HLS_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+# 兜底分片池并发数：与 yt-dlp 正常路同档 3 路；撞源站限速（429）
+# 时自动降到 1 路保成功（照 FetchV 的自适应打法）
+_HLS_POOL_CONCURRENCY = 3
 
 
-def _parse_hls_playlist(text, base_url):
-    """解析 m3u8 文本，返回 (variants, segments, map_uri, total_seconds)。
+class _UseYtdlp(Exception):
+    """播放列表形状正常，不走兜底，交回 yt-dlp。"""
 
-    variants 是 [(bandwidth, url)]（主播放列表才有）；segments 是媒体
-    播放列表的分片 URL（已按 base_url 补全）；map_uri 是 fMP4 的
-    EXT-X-MAP 初始化分片；total_seconds 是 EXTINF 标注的总时长。
-    """
-    variants = []
+
+def _hls_attr(line, name):
+    match = re.search(rf'{name}=("[^"]*"|[^,]*)', line)
+    if not match:
+        return None
+    return match.group(1).strip().strip('"')
+
+
+def _parse_hls_media(text, base_url):
+    """解析媒体播放列表：分片、加密密钥、初始化段、是否缺 TARGETDURATION。"""
+    from urllib.parse import urljoin
+
     segments = []
+    key = None
     map_uri = None
-    total = 0.0
-    pending_bandwidth = None
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("#EXT-X-STREAM-INF:"):
-            match = re.search(r"BANDWIDTH=(\d+)", line)
-            pending_bandwidth = int(match.group(1)) if match else 0
-            continue
-        if line.startswith("#EXT-X-MAP:"):
-            match = re.search(r'URI="([^"]+)"', line)
-            if match:
-                map_uri = urljoin(base_url, match.group(1))
-            continue
-        if line.startswith("#EXTINF:"):
-            try:
-                total += float(line.split(":", 1)[1].split(",", 1)[0])
-            except (ValueError, IndexError):
-                pass
-            continue
-        if line.startswith("#"):
-            continue
-        full_url = urljoin(base_url, line)
-        if pending_bandwidth is not None:
-            variants.append((pending_bandwidth, full_url))
-            pending_bandwidth = None
-        else:
-            segments.append(full_url)
-    return variants, segments, map_uri, total
-
-
-async def _ffmpeg_copy_to_mp4(source, dest, user_agent=False):
-    """ffmpeg -c copy 转封装为 mp4：先带 aac_adtstoasc 试，失败去掉再试。"""
-    dest = Path(dest)
-    for use_bsf in (True, False):
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-        if user_agent:
-            cmd += [
-                "-user_agent", HLS_UA,
-                "-reconnect", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
-            ]
-        cmd += ["-i", str(source), "-c", "copy"]
-        if use_bsf:
-            cmd += ["-bsf:a", "aac_adtstoasc"]
-        cmd += [str(dest)]
-        code, _err = await _run_media_cmd(cmd)
-        if code == 0 and dest.exists() and dest.stat().st_size > 0:
-            return True
-        dest.unlink(missing_ok=True)
-    return False
-
-
-def _hls_segment_keys(text, base_url, segment_count):
-    """逐分片扫描 EXT-X-KEY，返回与分片等长的密钥表。
-
-    每项为 None（不加密）或 (密钥 URL, IV 十六进制字符串)。
-    EXT-X-KEY 没写 IV 时，按 HLS 规范用媒体序列号+分片序号作 IV。
-    扫描结果与分片数对不上时整体返回全 None，宁可不解密也不错位。
-    """
-    keys = []
-    current = None
     media_sequence = 0
-    seg_index = 0
-    pending_variant = False
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
+    pending_duration = None
+    for raw in text.splitlines():
+        line = raw.strip()
         if not line:
-            continue
-        if line.startswith("#EXT-X-STREAM-INF:"):
-            pending_variant = True
             continue
         if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
             try:
-                media_sequence = int(line.split(":", 1)[1].split(",", 1)[0])
-            except (ValueError, IndexError):
+                media_sequence = int(line.split(":", 1)[1])
+            except ValueError:
                 pass
-            continue
-        if line.startswith("#EXT-X-KEY:"):
-            if "METHOD=NONE" in line:
-                current = None
-                continue
-            uri_match = re.search(r'URI="([^"]+)"', line)
-            if "METHOD=AES-128" not in line or not uri_match:
-                # SAMPLE-AES 等其它加密方式处理不了，标记为不可解密
-                current = ("unsupported", "")
-                continue
-            iv_match = re.search(r"IV=0x([0-9A-Fa-f]+)", line)
-            iv_hex = iv_match.group(1).lower().zfill(32) if iv_match else None
-            current = (urljoin(base_url, uri_match.group(1)), iv_hex)
-            continue
-        if line.startswith("#"):
-            continue
-        if pending_variant:
-            pending_variant = False
-            continue
-        if current is None:
-            keys.append(None)
-        elif current[0] == "unsupported":
-            keys.append(current)
-        else:
-            key_url, iv_hex = current
-            if iv_hex is None:
-                iv_hex = format(media_sequence + seg_index, "032x")
-            keys.append((key_url, iv_hex))
-        seg_index += 1
-    if len(keys) != segment_count:
-        return [None] * segment_count
-    return keys
+        elif line.startswith("#EXT-X-KEY:"):
+            method = _hls_attr(line, "METHOD") or "NONE"
+            key_uri = _hls_attr(line, "URI")
+            iv_text = _hls_attr(line, "IV")
+            if method.upper() == "AES-128" and key_uri:
+                iv = None
+                if iv_text:
+                    iv = bytes.fromhex(iv_text.removeprefix("0x").rjust(32, "0"))
+                key = {"uri": urljoin(base_url, key_uri), "iv": iv}
+            elif method.upper() != "NONE":
+                raise RuntimeError(f"不支持的 HLS 加密方式：{method}")
+            else:
+                key = None
+        elif line.startswith("#EXT-X-MAP:"):
+            map_value = _hls_attr(line, "URI")
+            if map_value:
+                map_uri = urljoin(base_url, map_value)
+        elif line.startswith("#EXTINF:"):
+            try:
+                pending_duration = float(line[8:].split(",", 1)[0])
+            except ValueError:
+                pending_duration = None
+        elif not line.startswith("#"):
+            segments.append({
+                "uri": urljoin(base_url, line),
+                "duration": pending_duration or 0.0,
+                "key": key,
+                "sequence": media_sequence + len(segments),
+            })
+            pending_duration = None
+    return {
+        "segments": segments,
+        "map_uri": map_uri,
+        "has_endlist": "#EXT-X-ENDLIST" in text,
+        "missing_td": "#EXT-X-TARGETDURATION" not in text,
+        "duration": sum(s["duration"] for s in segments),
+    }
 
 
-async def _download_hls_segments(media_url, text, dest_dir):
-    """逐分片下载 m3u8 并拼接为 media.mp4（ffmpeg 直拉失败时的回退）。"""
+def _pick_hls_variant(text, base_url):
+    """主列表里挑码率最高的变体 URL，没有返回 None。"""
+    from urllib.parse import urljoin
+
+    best_url = None
+    best_bandwidth = -1
+    pending_bandwidth = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            try:
+                pending_bandwidth = int(_hls_attr(line, "BANDWIDTH") or 0)
+            except ValueError:
+                pending_bandwidth = 0
+        elif line and not line.startswith("#") and pending_bandwidth is not None:
+            if pending_bandwidth > best_bandwidth:
+                best_bandwidth = pending_bandwidth
+                best_url = urljoin(base_url, line)
+            pending_bandwidth = None
+    return best_url
+
+
+async def _download_m3u8_pool(url, dest_dir, status_message=None):
+    """并行分片池下载缺 TARGETDURATION 的 m3u8，返回文件路径。
+
+    这类不规范列表 yt-dlp 会认错结构（分片被当格式、只下一片或
+    卡住，2026-12-02 实测）。这里自己解析播放列表，8 路并发拉
+    分片（连接复用）、AES-128 解密、拼接后 ffmpeg 转封装 mp4。
+    列表形状正常时抛 _UseYtdlp，交回 yt-dlp 走正常路。
+    """
+    import aiohttp
+
     dest_dir = Path(dest_dir)
-    variants, segments, map_uri, _total = _parse_hls_playlist(text, media_url)
-    if variants:
-        media_url = max(variants, key=lambda item: item[0])[1]
-        text = await _fetch_playlist_text(media_url)
-        _v, segments, map_uri, _total = _parse_hls_playlist(text, media_url)
-    if not segments:
-        raise RuntimeError("播放列表里没有可下载的分片")
+    timeout = aiohttp.ClientTimeout(total=None, connect=15, sock_read=60)
+    headers = {"User-Agent": _HLS_UA}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        async def fetch_text(target):
+            async with session.get(target) as resp:
+                resp.raise_for_status()
+                return await resp.text(errors="ignore"), str(resp.url)
 
-    seg_dir = dest_dir / "segs"
-    seg_dir.mkdir(parents=True, exist_ok=True)
-    seg_keys = _hls_segment_keys(text, media_url, len(segments))
-    part_urls = ([map_uri] if map_uri else []) + segments
-    part_keys = ([None] if map_uri else []) + seg_keys
-    key_hex_cache = {}
+        text, final_url = await fetch_text(url)
+        if "#EXT-X-STREAM-INF" in text:
+            variant_url = _pick_hls_variant(text, final_url)
+            if not variant_url:
+                raise _UseYtdlp
+            text, final_url = await fetch_text(variant_url)
+        info = _parse_hls_media(text, final_url)
+        if not info["missing_td"] or not info["segments"] or not info["has_endlist"]:
+            raise _UseYtdlp
 
-    async def fetch_key_hex(key_url):
-        if key_url in key_hex_cache:
-            return key_hex_cache[key_url]
-        key_path = seg_dir / f"key_{len(key_hex_cache)}.bin"
-        code, err = await _run_media_cmd([
-            "curl", "-fsSL", "--retry", "3", "--retry-all-errors",
-            "--retry-delay", "2", "-A", HLS_UA,
-            "-o", str(key_path), key_url,
-        ])
-        if code != 0 or not key_path.exists() or key_path.stat().st_size != 16:
-            raise RuntimeError(f"解密密钥下载失败：{err[-150:]}")
-        key_hex = key_path.read_bytes().hex()
-        key_hex_cache[key_url] = key_hex
-        return key_hex
+        segments = info["segments"]
+        total = len(segments)
+        seg_dir = dest_dir / "segments"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        key_cache = {}
+        done = 0
+        downloaded = 0
+        last_update = 0.0
+        last_bytes = 0
+        last_time = time.monotonic()
+        # 可调并发闸门：撞 429 限速时把上限降到 1 路
+        gate = {"limit": _HLS_POOL_CONCURRENCY, "active": 0}
+        gate_cond = asyncio.Condition()
 
-    part_files = []
-    for index, part_url in enumerate(part_urls):
-        part_path = seg_dir / f"part{index:05d}"
-        code, err = 1, ""
-        for attempt in range(4):
-            code, err = await _run_media_cmd([
-                "curl", "-fsSL", "--retry", "3", "--retry-all-errors",
-                "--retry-delay", "2", "-A", HLS_UA,
-                "-o", str(part_path), part_url,
-            ])
-            if code == 0 and part_path.exists() and part_path.stat().st_size > 0:
-                break
-            if attempt < 3:
-                await asyncio.sleep((2, 5, 10)[attempt])
-        if code != 0 or not part_path.exists() or part_path.stat().st_size == 0:
-            raise RuntimeError(
-                f"分片下载失败（第 {index + 1}/{len(part_urls)} 个）：{err[-150:]}"
-            )
-        key_info = part_keys[index]
-        if key_info is not None:
-            if key_info[0] == "unsupported":
-                raise RuntimeError("该视频用了不支持的加密方式（非 AES-128）")
-            key_hex = await fetch_key_hex(key_info[0])
-            dec_path = seg_dir / f"part{index:05d}.dec"
-            code, err = await _run_media_cmd([
-                "openssl", "enc", "-d", "-aes-128-cbc",
-                "-K", key_hex, "-iv", key_info[1],
-                "-in", str(part_path), "-out", str(dec_path),
-            ])
-            if code != 0 or not dec_path.exists() or dec_path.stat().st_size == 0:
-                if "命令不存在" in err:
-                    raise RuntimeError(
-                        "服务器缺少 openssl 命令，无法解密加密分片"
-                        "（请先 apt install -y openssl）"
+        async def gate_acquire():
+            async with gate_cond:
+                while gate["active"] >= gate["limit"]:
+                    await gate_cond.wait()
+                gate["active"] += 1
+
+        async def gate_release():
+            async with gate_cond:
+                gate["active"] -= 1
+                gate_cond.notify_all()
+
+        async def gate_downgrade():
+            async with gate_cond:
+                if gate["limit"] > 1:
+                    gate["limit"] = 1
+                    logging.warning("分片池撞源站限速，降到 1 路继续：%s", url)
+                    gate_cond.notify_all()
+
+        async def fetch_bytes(target):
+            last_error = None
+            for attempt in range(3):
+                try:
+                    async with session.get(target) as resp:
+                        if resp.status == 429:
+                            await gate_downgrade()
+                            raise RuntimeError("HTTP 429")
+                        resp.raise_for_status()
+                        return await resp.read()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    last_error = e
+                    if attempt < 2:
+                        await asyncio.sleep(2 ** attempt)
+            raise RuntimeError(f"分片下载失败：{target}（{last_error}）")
+
+        async def get_key(key_info):
+            if key_info["uri"] not in key_cache:
+                key_cache[key_info["uri"]] = await fetch_bytes(key_info["uri"])
+            return key_cache[key_info["uri"]]
+
+        async def download_segment(index, segment):
+            nonlocal done, downloaded, last_update, last_bytes, last_time
+            await gate_acquire()
+            try:
+                data = await fetch_bytes(segment["uri"])
+                if segment["key"]:
+                    from Cryptodome.Cipher import AES
+                    from Cryptodome.Util.Padding import unpad
+
+                    key_bytes = await get_key(segment["key"])
+                    iv = segment["key"]["iv"] or segment["sequence"].to_bytes(16, "big")
+                    data = unpad(
+                        AES.new(key_bytes, AES.MODE_CBC, iv).decrypt(data),
+                        AES.block_size,
                     )
-                raise RuntimeError(
-                    f"分片解密失败（第 {index + 1}/{len(part_urls)} 个）：{err[-150:]}"
-                )
-            dec_path.replace(part_path)
-        part_files.append(part_path)
+                suffix = Path(segment["uri"].split("?", 1)[0]).suffix.lower()
+                if suffix not in (".ts", ".mp4", ".m4s", ".m4v"):
+                    suffix = ".ts"
+                path = seg_dir / f"seg_{index:06d}{suffix}"
+                path.write_bytes(data)
+                done += 1
+                downloaded += len(data)
+                if status_message:
+                    now = time.monotonic()
+                    if now - last_update >= 1.0:
+                        speed = (downloaded - last_bytes) / max(now - last_time, 0.001)
+                        last_bytes, last_time, last_update = downloaded, now, now
+                        percent = done / total * 100
+                        text_out = (
+                            f"{progress_bar(percent)} {percent:.1f}%"
+                            f"（分片 {done}/{total}，已下 "
+                            f"{downloaded / 1024 / 1024:.1f} MB）"
+                        )
+                        if speed > 0:
+                            text_out += f"\n速度 {speed / 1024:.0f} KB/s"
+                            remain = (total - done) / max(done, 1) * (now - start_time)
+                            text_out += f" · 剩余 {int(remain // 60)}:{int(remain % 60):02d}"
+                        try:
+                            await edit_status(
+                                status_message,
+                                f"⬇️ 正在下载（兜底）：\n{url}\n{text_out}",
+                            )
+                        except Exception:
+                            pass
+                return path
+            finally:
+                await gate_release()
 
-    dest = dest_dir / "media.mp4"
-    with open(part_files[0], "rb") as fh:
-        head = fh.read(16)
-    if map_uri is None and head[4:8] == b"ftyp":
-        # 分片本身是完整 mp4 文件：用 concat 分离器无损拼接
-        list_path = seg_dir / "concat.txt"
-        list_path.write_text(
-            "".join(f"file '{path.resolve()}'\n" for path in part_files),
-            encoding="utf-8",
-        )
-        code, err = await _run_media_cmd([
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "concat", "-safe", "0", "-i", str(list_path),
-            "-c", "copy", str(dest),
-        ])
-        if code != 0 or not dest.exists() or dest.stat().st_size == 0:
-            raise RuntimeError("mp4 分片拼接失败：" + err[-200:])
-        return dest
+        start_time = time.monotonic()
+        paths = await asyncio.gather(*(
+            download_segment(i, segment) for i, segment in enumerate(segments)
+        ))
 
-    # TS / fMP4 分片流：二进制顺序拼接后转封装
-    joined = seg_dir / "joined.bin"
-    with open(joined, "wb") as out:
-        for part_path in part_files:
-            with open(part_path, "rb") as fh:
-                shutil.copyfileobj(fh, out, 1024 * 1024)
-    if not await _ffmpeg_copy_to_mp4(joined, dest):
-        raise RuntimeError("分片拼接后转封装 mp4 失败")
-    return dest
+        dest = dest_dir / "media.mp4"
+        first_suffix = paths[0].suffix.lower()
+        if info["map_uri"]:
+            init_data = await fetch_bytes(info["map_uri"])
+            merged = dest_dir / "media_merged.mp4"
+            with open(merged, "wb") as out:
+                out.write(init_data)
+                for path in paths:
+                    out.write(path.read_bytes())
+            await _ffmpeg_remux(merged, dest)
+            merged.unlink(missing_ok=True)
+        elif first_suffix in (".mp4", ".m4v"):
+            list_file = seg_dir / "concat.txt"
+            list_file.write_text(
+                "".join(f"file '{path.name}'\n" for path in paths),
+                encoding="utf-8",
+            )
+            await _ffmpeg_remux(list_file, dest, concat_list=True)
+        else:
+            merged = dest_dir / "media_merged.ts"
+            with open(merged, "wb") as out:
+                for path in paths:
+                    out.write(path.read_bytes())
+            await _ffmpeg_remux(merged, dest)
+            merged.unlink(missing_ok=True)
+        shutil.rmtree(seg_dir, ignore_errors=True)
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+        raise RuntimeError("兜底合并后文件为空")
 
 
-async def _download_m3u8(url, dest_dir):
-    """m3u8 下载：ffmpeg 按播放器方式整体拉流；失败或时长明显不足时
-    回退为逐分片下载拼接。"""
-    dest_dir = Path(dest_dir)
-    dest = dest_dir / "media.mp4"
-
-    text = ""
-    total = 0.0
+async def _ffmpeg_remux(source, dest, concat_list=False):
+    """ffmpeg 无损转封装为 mp4（分片拼接后统一走这里）。"""
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if concat_list:
+        cmd += ["-f", "concat", "-safe", "0"]
+    cmd += ["-i", str(source), "-c", "copy", "-y", str(dest)]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
     try:
-        text = await _fetch_playlist_text(url)
-        variants, _s, _m, total = _parse_hls_playlist(text, url)
-        if variants:
-            variant_url = max(variants, key=lambda item: item[0])[1]
-            variant_text = await _fetch_playlist_text(variant_url)
-            _v, _s, _m, total = _parse_hls_playlist(variant_text, variant_url)
-    except Exception:
-        logging.warning("读取 m3u8 播放列表失败，直接尝试 ffmpeg 拉流：%s", url)
-
-    pulled = await _ffmpeg_copy_to_mp4(url, dest, user_agent=True)
-    if not pulled:
-        await asyncio.sleep(5)
-        pulled = await _ffmpeg_copy_to_mp4(url, dest, user_agent=True)
-    if pulled:
-        if total <= 0:
-            return dest
-        duration, _w, _h = await _get_video_metadata(dest)
-        if duration == 0 or duration >= total * 0.9:
-            return dest
-        logging.warning(
-            "ffmpeg 直拉时长不足（%.1f < %.1f），回退逐分片下载", duration, total
+        _, stderr = await proc.communicate()
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "ffmpeg 转封装失败："
+            + stderr.decode("utf-8", errors="ignore").strip()[-300:]
         )
-        dest.unlink(missing_ok=True)
-
-    if not text:
-        text = await _fetch_playlist_text(url)
-    return await _download_hls_segments(url, text, dest_dir)
 
 
-async def download_stream_url(url, dest_dir):
+async def download_stream_url(url, dest_dir, status_message=None):
     """流媒体/视频直链下载，返回文件路径。
 
-    m3u8 不走 yt-dlp：yt-dlp 对缺少 #EXT-X-TARGETDURATION 的播放列表
-    会把每个分片当作独立 format，-f best 只下其中一个（几百 MB 的视频
-    只下到几秒）。m3u8 改走 _download_m3u8；mpd 与单文件直链仍走 yt-dlp。
+    m3u8/mpd/单文件直链统一走 yt-dlp。分片流（m3u8/mpd）先开
+    3 路并发下载，失败自动降 1 路重试一次（照 FetchV 的自适应
+    打法：被源站限速时降速保成功）；单文件直链不受并发参数影响。
+    下载进度解析 yt-dlp 输出刷新状态消息。
     """
     dest_dir = Path(dest_dir)
     if _media_url_suffix(url) == ".m3u8":
-        return await _download_m3u8(url, dest_dir)
+        # 缺 TARGETDURATION 的列表 yt-dlp 下不了，并行分片池兜底；
+        # 列表正常交回 yt-dlp，兜底失败也落回 yt-dlp 试最后一次
+        try:
+            return await _download_m3u8_pool(
+                url, dest_dir, status_message=status_message
+            )
+        except _UseYtdlp:
+            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.warning("分片池兜底失败，回退 yt-dlp：%s（%s）", url, e)
+            for leftover in dest_dir.glob("media*"):
+                try:
+                    if leftover.is_dir():
+                        shutil.rmtree(leftover, ignore_errors=True)
+                    else:
+                        leftover.unlink()
+                except Exception:
+                    pass
     base_cmd = [
         sys.executable, "-m", "yt_dlp",
         "--no-playlist",
+        "--newline",
         "--merge-output-format", "mp4",
         "--remux-video", "mp4",
         "--retries", "10",
@@ -4806,25 +3677,126 @@ async def download_stream_url(url, dest_dir):
         "-o", str(dest_dir / "media.%(ext)s"),
     ]
     last_error = ""
-    for fmt in YTDLP_FORMATS:
-        proc = await asyncio.create_subprocess_exec(
-            *base_cmd, "-f", fmt, url,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode == 0:
-            files = [
-                p for p in dest_dir.glob("media.*")
-                if p.is_file()
-                and p.stat().st_size > 0
-                and p.suffix.lower()
-                not in MEDIA_IMAGE_SUFFIXES + (".part", ".ytdl")
-            ]
-            if files:
-                return max(files, key=lambda p: p.stat().st_size)
-        last_error = stderr.decode("utf-8", errors="ignore").strip()
+    for fragments in (3, 1):
+        if fragments == 1:
+            logging.warning("yt-dlp 3 路并发下载失败，降 1 路重试：%s", url)
+        for fmt in YTDLP_FORMATS:
+            proc = await asyncio.create_subprocess_exec(
+                *base_cmd, "--concurrent-fragments", str(fragments),
+                "-f", fmt, url,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=1024 * 1024,
+            )
+            stderr_task = asyncio.create_task(proc.stderr.read())
+            last_update = 0.0
+            try:
+                while True:
+                    raw = await proc.stdout.readline()
+                    if not raw:
+                        break
+                    if not status_message:
+                        continue
+                    now = time.monotonic()
+                    if now - last_update < 1.0:
+                        continue
+                    progress = _ytdlp_progress_text(
+                        raw.decode("utf-8", errors="replace")
+                    )
+                    if not progress:
+                        continue
+                    last_update = now
+                    label = "⬇️ 正在下载" if fragments == 3 else "⬇️ 正在下载（降速重试）"
+                    try:
+                        await edit_status(
+                            status_message, f"{label}：\n{url}\n{progress}"
+                        )
+                    except Exception:
+                        pass
+                await proc.wait()
+            except asyncio.CancelledError:
+                # /cancel 时把下载进程一起杀掉，别留孤儿在后台继续下
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                stderr_task.cancel()
+                raise
+            stderr = await stderr_task
+            if proc.returncode == 0:
+                files = [
+                    p for p in dest_dir.glob("media.*")
+                    if p.is_file()
+                    and p.stat().st_size > 0
+                    and p.suffix.lower()
+                    not in MEDIA_IMAGE_SUFFIXES + (".part", ".ytdl")
+                ]
+                if files:
+                    return max(files, key=lambda p: p.stat().st_size)
+            last_error = stderr.decode("utf-8", errors="ignore").strip()
     raise RuntimeError("yt-dlp 下载失败：" + last_error[-300:])
+
+
+# 网页提取防广告：候选有多个时取最大的；只抓到小短视频时判定广告。
+WEB_AD_MIN_DURATION = 30
+WEB_AD_MIN_SIZE = 5 * 1024 * 1024
+
+
+def _entry_download_size(entry):
+    size = entry.get("filesize") or 0
+    for fmt in entry.get("formats") or []:
+        size = max(size, fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+    return size
+
+
+def _pick_largest_entry_url(info, original_url):
+    """yt-dlp 提取结果有多个条目时，挑体积最大（次选时长最长）的条目 URL。
+
+    广告条目通常又小又短、正片最大。单条目、或条目都没有大小信息时
+    返回 None，调用方按原链接走老流程。
+    """
+    if not info or info.get("_type") != "playlist":
+        return None
+    best_url = None
+    best_score = (0, 0)
+    for entry in info.get("entries") or []:
+        if not entry:
+            continue
+        score = (_entry_download_size(entry), entry.get("duration") or 0)
+        if score > best_score:
+            entry_url = entry.get("url") or entry.get("webpage_url")
+            if entry_url and entry_url != original_url:
+                best_score = score
+                best_url = entry_url
+    return best_url
+
+
+async def fetch_webpage_largest_url(url):
+    """网页预检：提取器给出多个条目时返回最大条目的 URL，否则 None。"""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "yt_dlp",
+            "-J", "--no-warnings",
+            url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        info = json.loads(stdout.decode("utf-8", "ignore"))
+    except Exception:
+        return None
+    return _pick_largest_entry_url(info, url)
 
 
 async def fetch_webpage_title(url):
@@ -4864,7 +3836,38 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
         if _media_url_suffix(url) in MEDIA_IMAGE_SUFFIXES:
             media_file = await download_image_url(url, job_dir)
         else:
-            media_file = await download_stream_url(url, job_dir)
+            download_url = url
+            if _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES:
+                # 网页链接：提取器给出多个条目时先挑最大的（广告又小又短）
+                largest_url = await fetch_webpage_largest_url(url)
+                if largest_url:
+                    download_url = largest_url
+            media_file = await download_stream_url(
+                download_url, job_dir, status_message=status_message
+            )
+            if (
+                _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES
+                and is_video(media_file)
+            ):
+                # 网页只抓到小短视频时多半是广告：不上传，按失败处理
+                duration, _w, _h = await _get_video_metadata(media_file)
+                size = file_size(media_file)
+                if (
+                    0 < duration < WEB_AD_MIN_DURATION
+                    or size < WEB_AD_MIN_SIZE
+                ):
+                    raise RuntimeError(
+                        "只抓到疑似广告的小视频"
+                        f"（时长 {duration:.0f} 秒、大小 "
+                        f"{size / 1024 / 1024:.1f} MB），已跳过不上传；"
+                        "请改发正片直链"
+                    )
+
+        if is_video(media_file) and not await _is_playable_video(media_file):
+            # 源文件本身损坏（如缺 moov）：上传了也播不了，直接判失败
+            raise RuntimeError(
+                "源文件损坏，播放不了（ffprobe 无法解析），已跳过不上传"
+            )
 
         output_files = [media_file]
         stage = "切片"
@@ -4880,9 +3883,13 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
 
         stage = "上传"
         caption = _caption_with_name(None, custom_name)
-        if not caption and _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES:
-            # 网页链接没有现成说明：取视频原标题当说明（取不到就留空）。
-            caption = await fetch_webpage_title(url)
+        if not caption:
+            if _media_url_suffix(url) not in MEDIA_FILE_SUFFIXES:
+                # 网页链接没有现成说明：取视频原标题当说明（取不到就留空）。
+                caption = await fetch_webpage_title(url)
+            else:
+                # 直链：网址自带文件名时拿它当说明（-n 指定仍然优先）。
+                caption = _name_from_url(url)
         await upload_media_group(
             output_files,
             target,
@@ -4901,13 +3908,362 @@ async def run_media_url_job(url, target, status_message, custom_name=None):
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)
 
-# <<< 修改结束
+
+# ============================================================
+# 链接转存
+# ============================================================
+async def run_transfer(event, link, status_message=None, cache_dir=None, custom_name=None):
+    if not is_allowed(event.sender_id):
+        return False
+
+    user = get_user(event.sender_id)
+
+    parsed = parse_message_link(link)
+
+    if not parsed:
+        return False
+
+    peer, message_id = parsed
+    target = user["target"]
+
+    # 解析强制用户号标记和评论区参数
+    force_user = " -r" in link
+    with_comments = " -c" in link
+    clean_link = link.replace(" -r", "").replace(" -c", "").strip()
+    comment_id = parse_comment_id(clean_link)
+
+    # 新任务优先复用已经存在的完整缓存；没有才创建新缓存目录。
+    if cache_dir:
+        task_dir = Path(cache_dir)
+        mark_cache_in_use(task_dir)
+    else:
+        safe_peer = str(peer).replace("-", "n")
+        task_dir = CACHE_DIR / f"task_{safe_peer}_{message_id}"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        mark_cache_in_use(task_dir)
+
+    try:
+        if status_message is not None:
+            await edit_status(
+                status_message,
+                "🔎 正在读取链接消息..."
+            )
+
+        set_job_stage("定位消息")
+        # 智能三级回退 + 强制指定逻辑
+        source_client = None
+        source_peer = None
+        source_message_id = None
+        linked_message = None
+
+        if comment_id is not None:
+            # 分支 1：评论区专属（必须用个人号）
+            if not user_available():
+                await edit_status(
+                    status_message,
+                    "❌ 这是评论区链接，请先完成个人号登录（td_login.py）。"
+                )
+                return False
+
+            source_peer, linked_message = await get_comment_message(peer, message_id, comment_id)
+            source_message_id = comment_id
+            source_client = user_td
+
+            if source_peer is None or linked_message is None:
+                await edit_status(
+                    status_message,
+                    "❌ 找不到评论消息。请确认普通账号能访问关联讨论群，且评论 ID 正确。"
+                )
+                return False
+        else:
+            # 普通频道/群组消息处理
+            source_peer = peer
+            source_message_id = message_id
+
+            if force_user and user_available():
+                # 分支 2：链接带了 -r，强制直接用个人号
+                source_client = user_td
+                linked_message = await get_linked_message(peer, message_id, source_client=source_client)
+            else:
+                # 分支 3：默认优先让 Bot 干活
+                source_client = bot_td
+                linked_message = await get_linked_message(peer, message_id, source_client=source_client)
+
+                # 分支 4：智能回退（Bot 无权限且个人号可用，自动切个人号兜底重试）
+                if not linked_message and user_available():
+                    source_client = user_td
+                    linked_message = await get_linked_message(peer, message_id, source_client=source_client)
+
+            if not linked_message:
+                await edit_status(
+                    status_message,
+                    "❌ 找不到这个消息。请确认 Bot 或普通账号有权限访问该群组/频道。"
+                )
+                return False
+
+        if not msg_has_media(linked_message):
+            logging.warning(
+                "消息无媒体判定：peer=%s msg=%s content=%s via=%s",
+                peer, message_id,
+                (linked_message.get("content") or {}).get("@type"),
+                "user" if source_client is user_td else "bot",
+            )
+            # 帖子本身无媒体时，带 -c 的频道帖子仍尝试转存评论区媒体
+            if comment_id is None and with_comments:
+                set_job_stage("评论区")
+                sent_comments, _total_comments = await maybe_transfer_comments(
+                    peer,
+                    message_id,
+                    target,
+                    status_message=status_message,
+                    source_client=source_client,
+                )
+                if sent_comments > 0:
+                    await edit_status(
+                        status_message,
+                        f"帖子本身没有媒体；评论区已转发 {sent_comments} 组媒体。"
+                    )
+                    flush_comment_failure(event.sender_id, link)
+                    return True
+            await edit_status(
+                status_message,
+                "❌ 这个链接指向的消息没有媒体。"
+            )
+            return False
+
+        # 带 -c 才在主贴传输前判断评论区能不能转，不行立即提示
+        comments_state = "ok" if with_comments else "skip"
+        if comment_id is None and with_comments:
+            comments_state = await precheck_comments(
+                peer,
+                message_id,
+                status_message=status_message,
+                source_client=source_client,
+            )
+
+        set_job_stage("读取媒体组")
+        # 第二步：如果是媒体组，精确探测同 media_album_id 的成员
+        messages = await get_album_messages(
+            source_peer,
+            linked_message,
+            source_client=source_client,
+        )
+
+        if not messages:
+            await edit_status(
+                status_message,
+                "❌ 没有找到可转存的媒体。"
+            )
+            return False
+
+        # 评论媒体按实际讨论群 Peer 和评论消息 ID 匹配缓存
+        cached = find_cached_task(source_peer, source_message_id)
+        if cached:
+            cached_dir, cached_data, cached_files = cached
+            # 刚创建的临时目录没有用处，直接释放；真正缓存进入占用状态。
+            if task_dir.resolve() != cached_dir.resolve():
+                safe_remove(task_dir)
+                unmark_cache_in_use(task_dir)
+            task_dir = cached_dir
+            mark_cache_in_use(task_dir)
+            cached_data["miss_count"] = 0
+            cached_data["use_count"] = int(cached_data.get("use_count", 0)) + 1
+            cached_data["last_used"] = time.time()
+            _write_manifest(task_dir, cached_data)
+            current_job = CURRENT_JOB_ID.get()
+            already_sent = (
+                current_job
+                and str(cached_data.get("sending_target")) == str(target)
+                and current_job in (
+                    cached_data.get("sent_job_id"),
+                    cached_data.get("sending_job_id"),
+                )
+            )
+            await edit_status(
+                status_message,
+                f"♻️ 命中缓存：{len(cached_files)} 个文件\n"
+                + ("本任务已发送，跳过重复上传。" if already_sent
+                   else "开始上传...")
+            )
+            set_job_stage("上传")
+            if not already_sent:
+                cached_data["sending_job_id"] = current_job
+                cached_data["sending_target"] = str(target)
+                _write_manifest(task_dir, cached_data)
+                await upload_media_group(
+                    cached_files,
+                    target,
+                    caption=_caption_with_name(
+                        clean_caption(
+                            next((msg_caption(m) for m in messages
+                                  if msg_caption(m)), None)),
+                        custom_name,
+                    ),
+                    status_message=status_message,
+                    kinds=cached_data.get("kinds")
+                    or _derive_kinds_from_messages(cached_files, messages),
+                )
+                cached_data["sent_job_id"] = current_job
+                _write_manifest(task_dir, cached_data)
+            # 帖子转存完成后自动转存评论区媒体
+            if comment_id is None and comments_state == "ok":
+                sent_post = cached_data.get("sent_post") or {}
+                cached_main_id = (
+                    sent_post.get("id")
+                    if str(sent_post.get("target")) == str(target)
+                    else None)
+                await maybe_transfer_comments(
+                    peer,
+                    message_id,
+                    target,
+                    status_message=status_message,
+                    source_client=source_client,
+                    main_post_id=cached_main_id,
+                )
+            if comment_id is None and with_comments:
+                flush_comment_failure(event.sender_id, link)
+            return len(messages) > 0
+
+        if not ensure_cache_room(
+            exclude=task_dir
+        ):
+            await edit_status(
+                status_message,
+                f"❌ 缓存已达到 {MAX_CACHE_GB} GB，无法开始任务。"
+            )
+            return False
+
+        logging.info(
+            "Transfer: user=%s peer=%s message=%s "
+            "album=%s count=%s target=%s",
+            event.sender_id,
+            source_peer,
+            source_message_id,
+            msg_grouped_id(linked_message),
+            len(messages),
+            target,
+        )
+
+        # 不再单独发送“找到媒体”消息。
+        # 直接更新任务状态消息，后续下载/上传进度继续编辑同一条消息。
+        await edit_status(
+            status_message,
+            f"找到媒体：{len(messages)} 个\n"
+            "开始下载..."
+        )
+
+        set_job_stage("下载")
+        _count, main_post_id = await process_album(
+            messages,
+            target,
+            task_dir,
+            status_message=status_message,
+            source_peer=source_peer,
+            custom_name=custom_name,
+            source_client=source_client,
+        )
+
+        # 帖子转存完成后自动转存评论区媒体
+        if comment_id is None and comments_state == "ok":
+            await maybe_transfer_comments(
+                peer,
+                message_id,
+                target,
+                status_message=status_message,
+                source_client=source_client,
+                main_post_id=main_post_id,
+            )
+        if comment_id is None and with_comments:
+            flush_comment_failure(event.sender_id, link)
+        return True
+
+    except asyncio.CancelledError:
+        # 不把任务取消转换成 False。
+        # worker 会区分用户 /cancel 与机器人关闭/重启。
+        raise
+
+    except (ConnectionError, asyncio.TimeoutError) as e:
+        # 连接断开/请求超时：不计入最终失败，交给 worker 重新排队。
+        logging.warning(
+            "Telegram/network interruption; keeping job for retry: %s: %s",
+            type(e).__name__,
+            e,
+        )
+        raise RetryableTransferError(str(e)) from e
+
+    except TdError as e:
+        if e.is_flood:
+            wait = e.flood_seconds() or 0
+            await edit_status(
+                status_message,
+                f"⏳ Telegram 限流：等待 {wait} 秒。"
+            )
+            return False
+        if e.code == 0 and "timeout" in (e.message or ""):
+            logging.warning(
+                "Telegram/network interruption; keeping job for retry: %s",
+                e,
+            )
+            raise RetryableTransferError(str(e)) from e
+        logging.exception("Transfer failed")
+        stage = JOB_STAGES.get(CURRENT_JOB_ID.get()) or "处理"
+        await edit_status(
+            status_message,
+            f"❌ {stage}失败：{e}\n\n详细日志：bot.log"
+        )
+        return False
+
+    except Exception as e:
+        logging.exception(
+            "Transfer failed"
+        )
+
+        stage = JOB_STAGES.get(CURRENT_JOB_ID.get()) or "处理"
+        await edit_status(
+            status_message,
+            f"❌ {stage}失败：{e}\n\n详细日志：bot.log"
+        )
+
+        return False
+
+    finally:
+        # 缓存不再在任务结束时删除；只有 /clearcache、连续多次未使用淘汰、
+        # 或容量保底机制才会删除。
+        unmark_cache_in_use(task_dir)
+        release_cache_reservation(task_dir)
+
+        # 只有完整且已登记 ready=True 的缓存允许保留。
+        # 下载中断、下载失败、取消、异常等产生的未完成目录必须立即删除，
+        # 防止半成品被后续任务误认为可复用缓存。
+        try:
+            manifest = _read_manifest(task_dir)
+            if not manifest or not manifest.get("ready"):
+                safe_remove(task_dir)
+                logging.info("Removed incomplete cache: %s", task_dir)
+        except Exception:
+            logging.exception("Failed to clean incomplete cache: %s", task_dir)
+            safe_remove(task_dir)
+
+        # 不清理全局总状态消息的状态锁；后台任务结束后仍可能有其他任务继续更新同一条消息。
 
 
 # ============================================================
 # 命令
 # ============================================================
-@client.on(events.NewMessage(pattern=r"^/start$"))
+async def restart_handler(event):
+    if not is_allowed(event.sender_id):
+        await event.reply("你没有权限使用此 Bot。")
+        return
+    # 手动重启：先持久化队列再退出进程，systemd Restart=always 拉回，
+    # 未完成任务启动后自动恢复排队。假运行时也能用它脱困。
+    save_persistent_queue()
+    await event.reply("🔄 正在重启机器人，未完成任务会自动恢复排队。")
+    logging.warning(
+        "Manual /restart by user=%s; exiting for systemd restart.",
+        event.sender_id)
+    threading.Timer(1, lambda: os._exit(0)).start()
+
+
 async def start_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -4928,9 +4284,10 @@ async def start_handler(event):
         "/clearcache - 手动清理缓存\n"
         "/failed - 查看失败任务\n"
         "/retry - 重试失败任务（/retry 编号 或 /retry all）\n"
-        "/clearfailed - 清空失败记录\n"
+        "/clearfailed - 清空失败记录（带编号只删一条）\n"
         "/range - 区间批量转发\n"
-        "/stop - 停止区间转发\n"
+        "/pauserange - 暂停区间转发\n"
+        "/cancelallrange - 取消区间转发并清空进度\n"
         "/resume - 继续区间转发\n"
         "/restart - 重启机器人（任务自动恢复）\n\n"
         "【链接格式与高级玩法】\n"
@@ -4960,7 +4317,7 @@ async def start_handler(event):
     )
 
 
-# >>> 修改开始：/target 设置时校验目标类型（频道/超级群/普通群）
+# /target 设置时校验目标类型（频道/超级群/普通群）
 async def describe_target_chat(peer_id):
     """查目标 ID 是频道、超级群还是普通群。
 
@@ -4969,39 +4326,27 @@ async def describe_target_chat(peer_id):
     再用机器人号查；两个号都查不到时不存、不改，只报原因。
     """
     last_error = None
-    for candidate in (user_client, client):
+    for candidate in (user_td, bot_td):
         if candidate is None:
             continue
         try:
-            entity = await candidate.get_entity(peer_id)
+            chat_id = await resolve_chat_id(candidate, peer_id)
+            chat = await candidate.get_chat(chat_id)
         except Exception as exc:  # noqa: BLE001 - 只记原因，换下一个号查
             last_error = exc
             continue
-        title = getattr(entity, "title", None) or ""
-        if isinstance(entity, types.Channel):
-            if getattr(entity, "megagroup", False):
-                return "超级群", title
-            return "频道", title
-        if isinstance(entity, types.Chat):
+        title = chat.get("title") or ""
+        ctype = (chat.get("type") or {}).get("@type")
+        if ctype == "chatTypeSupergroup":
+            if chat["type"].get("is_channel"):
+                return "频道", title
+            return "超级群", title
+        if ctype == "chatTypeBasicGroup":
             return "普通群", title
         return "未知类型", title
     return None, f"两个号都查不到（{last_error}），可能还没被拉进去"
 
 
-@client.on(events.NewMessage(pattern=r"^/restart$"))
-async def restart_handler(event):
-    if not is_allowed(event.sender_id):
-        await event.reply("你没有权限使用此 Bot。")
-        return
-    # 手动重启：先持久化队列再退出进程，systemd Restart=always 拉回，
-    # 未完成任务启动后自动恢复排队。假运行时也能用它脱困。
-    save_persistent_queue()
-    await event.reply("🔄 正在重启机器人，未完成任务会自动恢复排队。")
-    logging.warning("Manual /restart by user=%s; exiting for systemd restart.", event.sender_id)
-    threading.Timer(1, lambda: os._exit(0)).start()
-
-
-@client.on(events.NewMessage(pattern=r"^/target(?:\s+(-100\d+|default))?$"))
 async def target_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -5021,7 +4366,7 @@ async def target_handler(event):
         )
         return
 
-    # >>> 修改开始：/target default 恢复默认目标
+    # /target default 恢复默认目标
     if target == "default":
         label, extra = await describe_target_chat(DEFAULT_TARGET_CHAT_ID)
         user["target"] = DEFAULT_TARGET_CHAT_ID
@@ -5038,7 +4383,6 @@ async def target_handler(event):
                 f"✅ 已恢复默认目标{label}：{DEFAULT_TARGET_CHAT_ID}{suffix}"
             )
         return
-    # <<< 修改结束
 
     label, extra = await describe_target_chat(int(target))
     if label is None:
@@ -5055,18 +4399,16 @@ async def target_handler(event):
     await event.reply(
         f"✅ 已设置目标{label}：{target}{suffix}"
     )
-# <<< 修改结束
 
 
-# >>> 修改开始：区间批量转发命令 /range /stop /resume
-@client.on(events.NewMessage(pattern=r"^/range(?:\s+(.+))?$"))
+# 区间批量转发命令 /range /pauserange /resume /cancelallrange
 async def range_handler(event):
     if not is_allowed(event.sender_id):
         return
 
-    if not ENABLE_USER_LOGIN or user_client is None:
+    if not user_available():
         await event.reply(
-            "❌ 区间转发需要先启用个人号登录（原生转发由个人号执行）。"
+            "❌ 区间转发需要先完成个人号登录（原生转发由个人号执行）。"
         )
         return
 
@@ -5077,7 +4419,7 @@ async def range_handler(event):
         return
 
     if range_running:
-        await event.reply("⚠️ 当前已有区间转发在运行，发送 /stop 可停止。")
+        await event.reply("⚠️ 当前已有区间转发在运行，发送 /pauserange 可暂停、/cancelallrange 可取消。")
         return
 
     raw = (event.pattern_match.group(1) or "").strip()
@@ -5087,10 +4429,11 @@ async def range_handler(event):
     skip_comments = not flag_c
     tokens = [t for t in raw.split() if t not in ("-m", "-c")]
 
-    if len(tokens) < 2:
+    if not tokens:
         await event.reply(
             "用法：\n"
             "/range <起始链接> <结束链接|结束ID|end> [-c]\n"
+            "/range <单个链接> [-c]：只转这一条，是媒体组时自动整组转\n"
             "-c 表示连评论区一并转发；不加只搬主贴。"
         )
         return
@@ -5100,6 +4443,22 @@ async def range_handler(event):
         await event.reply("❌ 第一个参数不是有效的消息链接。")
         return
     src_peer, start_id = parsed_start
+
+    if len(tokens) == 1:
+        # 单个链接也转：是媒体组时自动展开整组——把结束点扩到
+        # 组内最大 ID、起始点改成最小 ID；普通单条则终点就是它自己。
+        # 下面按区间流程照常转发。
+        single_msg = await get_linked_message(
+            src_peer, start_id, source_client=user_td)
+        if single_msg is not None and msg_grouped_id(single_msg):
+            members = await get_album_messages(
+                src_peer, single_msg, source_client=user_td)
+            member_ids = [msg_id(m) for m in members if m]
+            if member_ids:
+                tokens = [tokens[0], str(max(member_ids))]
+                start_id = min(member_ids)
+        if len(tokens) == 1:
+            tokens.append(str(start_id))
 
     end_token = tokens[1].strip().lower()
     if end_token in ("end", "all", "latest"):
@@ -5140,21 +4499,38 @@ async def range_handler(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/stop$"))
-async def range_stop_handler(event):
+async def range_pause_handler(event):
     if not is_allowed(event.sender_id):
         return
 
     if range_running:
         range_cancel_event.set()
         await event.reply(
-            "⏳ 正在完成当前批次后停止，进度会保存，之后可 /resume 继续。"
+            "⏳ 正在完成当前批次后暂停，进度会保存，之后可 /resume 继续。"
         )
     else:
         await event.reply("当前没有正在运行的区间转发。")
 
 
-@client.on(events.NewMessage(pattern=r"^/resume$"))
+async def range_cancelall_handler(event):
+    if not is_allowed(event.sender_id):
+        return
+
+    global range_discard_state
+    if range_running:
+        range_discard_state = True
+        range_cancel_event.set()
+        await event.reply(
+            "⏳ 正在取消区间转发：当前批次处理完后停止，并清空进度。"
+        )
+        return
+    if load_range_state():
+        clear_range_state()
+        await event.reply("🧹 已清空保存的区间转发进度。")
+    else:
+        await event.reply("当前没有可清空的区间转发。")
+
+
 async def range_resume_handler(event):
     if not is_allowed(event.sender_id):
         return
@@ -5163,8 +4539,8 @@ async def range_resume_handler(event):
         await event.reply("⚠️ 当前已有区间转发在运行。")
         return
 
-    if not ENABLE_USER_LOGIN or user_client is None:
-        await event.reply("❌ 区间转发需要先启用个人号登录。")
+    if not user_available():
+        await event.reply("❌ 区间转发需要先完成个人号登录。")
         return
 
     if USER_SESSION_LOCKED:
@@ -5193,10 +4569,7 @@ async def range_resume_handler(event):
         )
     )
 
-# <<< 修改结束
 
-
-@client.on(events.NewMessage(pattern=r"^/status$"))
 async def status_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -5227,7 +4600,6 @@ async def status_handler(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/queue$"))
 async def queue_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -5235,7 +4607,6 @@ async def queue_handler(event):
 
     # /queue 是查看命令：每次查看时都重新建立总状态盒子。
     # 先删除旧盒子，再把新的状态消息发到当前 /queue 消息下面，确保总在最下面。
-    # 新消息从创建这一刻开始计算 5 秒编辑周期。
     try:
         await create_or_move_global_status(event=event, force_new=True)
     except Exception:
@@ -5274,21 +4645,20 @@ async def queue_handler(event):
     )
 
 
-@client.on(events.NewMessage(pattern=r"^/cancel$"))
 async def cancel_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
         return
     await event.reply("请在状态列表直接点击 /cancel_xxxxxxxx 的快捷命令以精准取消对应任务。")
 
-@client.on(events.NewMessage(pattern=r"^/cancel_([a-f0-9]{8})$"))
+
 async def cancel_specific_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
         return
     short_id = event.pattern_match.group(1)
     jobs = USER_JOBS.get(event.sender_id, [])
-    
+
     for jid in jobs:
         if jid.startswith(short_id):
             job = JOBS.get(jid)
@@ -5314,10 +4684,10 @@ async def cancel_specific_handler(event):
                 save_persistent_queue()
                 await refresh_global_status()
                 return
-                
+
     await event.reply(f"⚠️ 找不到可以取消的任务 [{short_id}]。它可能已经完成或被清除。")
 
-@client.on(events.NewMessage(pattern=r"^/cancelall$"))
+
 async def cancelall_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -5360,7 +4730,6 @@ async def cancelall_handler(event):
         await event.reply("你当前没有运行中或排队中的任务。")
 
 
-@client.on(events.NewMessage(pattern=r"^/clearqueue$"))
 async def clearqueue_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -5397,7 +4766,6 @@ async def clearqueue_handler(event):
     await event.reply("🧹 任务队列已全部清空。\n缓存不会删除。")
 
 
-@client.on(events.NewMessage(pattern=r"^/failed$"))
 async def failed_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -5420,13 +4788,14 @@ async def failed_handler(event):
         error = str(item.get("error") or "").strip()
         if error:
             lines.append(f"   原因：{error}")
+    lines.append("")
+    lines.append("回复 /retry 编号 重试单条，或 /retry all 全部重试。")
 
     text = "\n".join(lines)
     for start in range(0, len(text), 3800):
         await event.reply(text[start:start + 3800], link_preview=False)
 
 
-@client.on(events.NewMessage(pattern=r"^/retry(?:\s+(\S+))?$"))
 async def retry_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -5490,13 +4859,37 @@ async def retry_handler(event):
     await event.reply(f"🔁 已重新入队 {len(chosen)} 条失败任务。")
 
 
-@client.on(events.NewMessage(pattern=r"^/clearfailed$"))
 async def clearfailed_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
         return
 
     user_id = int(event.sender_id)
+    arg = (event.pattern_match.group(1) or "").strip()
+
+    if arg:
+        # 带编号只删一条，编号与 /failed、/retry 共用同一套。
+        if not arg.isdigit():
+            await event.reply(
+                "用法：/clearfailed 编号（编号见 /failed）只删一条；"
+                "不带编号清空全部。")
+            return
+        mine = [
+            item
+            for item in FAILED_TASKS
+            if int(item.get("user_id", 0) or 0) == user_id and item.get("link")
+        ]
+        index = int(arg)
+        if not 1 <= index <= len(mine):
+            await event.reply(f"编号超出范围：你共有 {len(mine)} 条失败记录。")
+            return
+        target_item = mine[index - 1]
+        FAILED_TASKS.remove(target_item)
+        save_persistent_queue()
+        await event.reply(
+            f"🧹 已删除第 {index} 条失败记录：\n{target_item.get('link')}")
+        return
+
     before = len(FAILED_TASKS)
     FAILED_TASKS[:] = [
         item
@@ -5511,7 +4904,6 @@ async def clearfailed_handler(event):
         await event.reply("当前没有你的失败记录。")
 
 
-@client.on(events.NewMessage(pattern=r"^/clearcache$"))
 async def clearcache_handler(event):
     if not is_allowed(event.sender_id):
         await event.reply("你没有权限使用此 Bot。")
@@ -5541,315 +4933,54 @@ async def clearcache_handler(event):
     )
 
 
-# ============================================================
-# 链接转存
-# ============================================================
-async def run_transfer(event, link, status_message=None, cache_dir=None, custom_name=None):
-    if not is_allowed(event.sender_id):
-        return False
 
-    user = get_user(event.sender_id)
+def parse_link_tasks(text):
+    """把一条消息切成逐个任务：按链接出现顺序，每条链接只取它后面
+    到下一条链接之间的 -n 名字，复制一堆任务一次发也能分开下载。"""
+    text = text or ""
+    found = []  # (start, end, kind, link)
+    for match in MEDIA_URL_RE.finditer(text):
+        found.append((match.start(), match.end(), "media", match.group(0)))
+    for match in TG_LINK_RE.finditer(text):
+        if parse_message_link(match.group(0)):
+            found.append(
+                (match.start(), match.end(), "tg", match.group(0).strip()))
+    spans = [(start, end) for start, end, _, _ in found]
+    for match in WEB_URL_RE.finditer(text):
+        url = match.group(0).rstrip(").,，。、;；:：!！?？]}>\"'")
+        if not url or "t.me/" in url or parse_message_link(url):
+            continue
+        if any(match.start() < end and start < match.end()
+               for start, end in spans):
+            continue
+        found.append((match.start(), match.start() + len(url), "web", url))
+    found.sort(key=lambda item: item[0])
 
-    parsed = parse_message_link(link)
-
-    if not parsed:
-        return False
-
-    peer, message_id = parsed
-    target = user["target"]
-
-    # >>> 修改开始：解析强制用户号标记和评论区参数
-    force_user = " -r" in link
-    with_comments = " -c" in link
-    clean_link = link.replace(" -r", "").replace(" -c", "").strip()
-    comment_id = parse_comment_id(clean_link)
-    # <<< 修改结束
-
-    # 新任务优先复用已经存在的完整缓存；没有才创建新缓存目录。
-    if cache_dir:
-        task_dir = Path(cache_dir)
-        mark_cache_in_use(task_dir)
-    else:
-        safe_peer = str(peer).replace("-", "n")
-        task_dir = CACHE_DIR / f"task_{safe_peer}_{message_id}"
-        task_dir.mkdir(parents=True, exist_ok=True)
-        mark_cache_in_use(task_dir)
-
-    try:
-        if status_message is not None:
-            await edit_status(
-                status_message,
-                "🔎 正在读取链接消息..."
-            )
-
-        set_job_stage("定位消息")
-        # >>> 修改开始：智能三级回退 + 强制指定逻辑
-        source_client = None
-        source_peer = None
-        source_message_id = None
-        linked_message = None
-
-        if comment_id is not None:
-            # 分支 1：评论区专属（必须用个人号）
-            if not ENABLE_USER_LOGIN or user_client is None:
-                await edit_status(
-                    status_message,
-                    "❌ 这是评论区链接，请先启用普通用户登录并配置 USER_SESSION_STRING。"
-                )
-                return False
-            
-            source_peer, linked_message = await get_comment_message(peer, message_id, comment_id)
-            source_message_id = comment_id
-            source_client = user_client
-            
-            if source_peer is None or linked_message is None:
-                await edit_status(
-                    status_message,
-                    "❌ 找不到评论消息。请确认普通账号能访问关联讨论群，且评论 ID 正确。"
-                )
-                return False
-        else:
-            # 普通频道/群组消息处理
-            source_peer = peer
-            source_message_id = message_id
-            
-            if force_user and ENABLE_USER_LOGIN and user_client:
-                # 分支 2：链接带了 -r，强制直接用个人号
-                source_client = user_client
-                try:
-                    linked_message = await get_linked_message(peer, message_id, source_client=source_client)
-                except Exception:
-                    linked_message = None
-            else:
-                # 分支 3：默认优先让 Bot 干活
-                source_client = client
-                try:
-                    linked_message = await get_linked_message(peer, message_id, source_client=source_client)
-                except Exception:
-                    linked_message = None
-                
-                # 分支 4：智能回退（Bot 无权限且配了个人号，自动切个人号兜底重试）
-                if not linked_message and ENABLE_USER_LOGIN and user_client:
-                    source_client = user_client
-                    try:
-                        linked_message = await get_linked_message(peer, message_id, source_client=source_client)
-                    except Exception:
-                        linked_message = None
-
-            if not linked_message:
-                await edit_status(
-                    status_message,
-                    "❌ 找不到这个消息。请确认 Bot 或普通账号有权限访问该群组/频道。"
-                )
-                return False
-        # <<< 修改结束
-
-        if not linked_message.media:
-            # >>> 修改开始：帖子本身无媒体时，带 -c 的频道帖子仍尝试转存评论区媒体
-            if comment_id is None and with_comments:
-                set_job_stage("评论区")
-                sent_comments, _total_comments = await maybe_transfer_comments(
-                    peer,
-                    message_id,
-                    target,
-                    status_message=status_message,
-                    source_client=source_client,
-                )
-                if sent_comments > 0:
-                    await edit_status(
-                        status_message,
-                        f"帖子本身没有媒体；评论区已转发 {sent_comments} 组媒体。"
-                    )
-                    flush_comment_failure(event.sender_id, link)
-                    return True
-            # <<< 修改结束
-            await edit_status(
-                status_message,
-                "❌ 这个链接指向的消息没有媒体。"
-            )
-            return False
-
-        # >>> 修改开始：带 -c 才在主贴传输前判断评论区能不能转，不行立即提示
-        comments_state = "ok" if with_comments else "skip"
-        if comment_id is None and with_comments:
-            comments_state = await precheck_comments(
-                peer,
-                message_id,
-                status_message=status_message,
-                source_client=source_client,
-            )
-        # <<< 修改结束
-
-        set_job_stage("读取媒体组")
-        # 第二步：如果是媒体组，精确探测同 grouped_id 的成员
-        messages = await get_album_messages(
-            source_peer,
-            linked_message,
-            source_client=source_client,
-        )
-
-        if not messages:
-            await edit_status(
-                status_message,
-                "❌ 没有找到可转存的媒体。"
-            )
-            return False
-
-        # >>> 修改开始：评论媒体按实际讨论群 Peer 和评论消息 ID 匹配缓存
-        cached = find_cached_task(source_peer, source_message_id)
-        # <<< 修改结束
-        if cached:
-            cached_dir, cached_data, cached_files = cached
-            # 刚创建的临时目录没有用处，直接释放；真正缓存进入占用状态。
-            if task_dir.resolve() != cached_dir.resolve():
-                safe_remove(task_dir)
-                unmark_cache_in_use(task_dir)
-            task_dir = cached_dir
-            mark_cache_in_use(task_dir)
-            cached_data["miss_count"] = 0
-            cached_data["use_count"] = int(cached_data.get("use_count", 0)) + 1
-            cached_data["last_used"] = time.time()
-            _write_manifest(task_dir, cached_data)
-            await edit_status(
-                status_message,
-                f"♻️ 命中缓存：{len(cached_files)} 个文件\n开始上传..."
-            )
-            set_job_stage("上传")
-            count = await upload_media_group(
-                cached_files,
-                target,
-                caption=_caption_with_name(
-                    next((getattr(m, "message", None) for m in messages if getattr(m, "message", None)), None),
-                    custom_name,
-                ),
-                status_message=status_message,
-            )
-            # send_album_from_handles 已经安排最终状态更新。
-            # 这里不再同步编辑，避免覆盖“📦 媒体组发送完成”并阻塞下一任务。
-            # >>> 修改开始：帖子转存完成后自动转存评论区媒体
-            if comment_id is None and comments_state == "ok":
-                await maybe_transfer_comments(
-                    peer,
-                    message_id,
-                    target,
-                    status_message=status_message,
-                    source_client=source_client,
-                )
-            # <<< 修改结束
-            if comment_id is None and with_comments:
-                flush_comment_failure(event.sender_id, link)
-            return len(messages) > 0
-
-        if not ensure_cache_room(
-            exclude=task_dir
-        ):
-            await edit_status(
-                status_message,
-                f"❌ 缓存已达到 {MAX_CACHE_GB} GB，无法开始任务。"
-            )
-            return False
-
-        logging.info(
-            "Transfer: user=%s peer=%s message=%s "
-            "album=%s count=%s target=%s",
-            event.sender_id,
-            source_peer,
-            source_message_id,
-            linked_message.grouped_id,
-            len(messages),
-            target,
-        )
-
-        # 不再单独发送“找到媒体”消息。
-        # 直接更新任务状态消息，后续下载/上传进度继续编辑同一条消息。
-        await edit_status(
-            status_message,
-            f"找到媒体：{len(messages)} 个\n"
-            "开始下载..."
-        )
-
-        set_job_stage("下载")
-        count = await process_album(
-            messages,
-            target,
-            task_dir,
-            status_message=status_message,
-            source_peer=source_peer,
-            custom_name=custom_name,
-        )
-
-        # send_album_from_handles 已经安排最终状态更新。
-        # 不再等待额外的状态编辑，队列可以立即处理下一个任务。
-        # >>> 修改开始：帖子转存完成后自动转存评论区媒体
-        if comment_id is None and comments_state == "ok":
-            await maybe_transfer_comments(
-                peer,
-                message_id,
-                target,
-                status_message=status_message,
-                source_client=source_client,
-            )
-        # <<< 修改结束
-        if comment_id is None and with_comments:
-            flush_comment_failure(event.sender_id, link)
-        return True
-
-    except asyncio.CancelledError:
-        # 不把任务取消转换成 False。
-        # worker 会区分用户 /cancel 与机器人关闭/重启。
-        raise
-
-    except (ConnectionError, asyncio.TimeoutError) as e:
-        # Telegram 连接断开/请求超时：不计入最终失败，交给 worker 重新排队。
-        logging.warning(
-            "Telegram/network interruption; keeping job for retry: %s: %s",
-            type(e).__name__,
-            e,
-        )
-        raise RetryableTransferError(str(e)) from e
-
-    except FloodWaitError as e:
-        await edit_status(
-            status_message,
-            f"⏳ Telegram 限流：等待 {e.seconds} 秒。"
-        )
-        return False
-
-    except Exception as e:
-        logging.exception(
-            "Transfer failed"
-        )
-
-        stage = JOB_STAGES.get(CURRENT_JOB_ID.get()) or "处理"
-        await edit_status(
-            status_message,
-            f"❌ {stage}失败：{e}\n\n详细日志：bot.log"
-        )
-
-        return False
-
-    finally:
-        # 缓存不再在任务结束时删除；只有 /clearcache、连续多次未使用淘汰、
-        # 或容量保底机制才会删除。
-        unmark_cache_in_use(task_dir)
-        release_cache_reservation(task_dir)
-
-        # 只有完整且已登记 ready=True 的缓存允许保留。
-        # 下载中断、下载失败、取消、异常等产生的未完成目录必须立即删除，
-        # 防止半成品被后续任务误认为可复用缓存。
-        try:
-            manifest = _read_manifest(task_dir)
-            if not manifest or not manifest.get("ready"):
-                safe_remove(task_dir)
-                logging.info("Removed incomplete cache: %s", task_dir)
-        except Exception:
-            logging.exception("Failed to clean incomplete cache: %s", task_dir)
-            safe_remove(task_dir)
-
-        # 不清理全局总状态消息的状态锁；后台任务结束后仍可能有其他任务继续更新同一条消息。
+    tasks = []
+    seen = set()
+    for index, (start, end, kind, link) in enumerate(found):
+        if link in seen:
+            continue
+        seen.add(link)
+        tail_end = found[index + 1][0] if index + 1 < len(found) else len(text)
+        tail = text[end:tail_end]
+        custom_name = None
+        name_match = re.search(r"(?:^|[\s。，、；：])\s*-n\s+(.+)", tail, re.DOTALL)
+        if name_match:
+            # 名字只取一行，避免把下一条任务前的用户名等文字串进来
+            custom_name = name_match.group(1).split("\n")[0].strip() or None
+        flag_zone = re.split(r"(?:^|[\s。，、；：])\s*-n\s+", tail, maxsplit=1)[0]
+        tasks.append({
+            "kind": kind,
+            "link": link,
+            "custom_name": custom_name,
+            "tail": tail,
+            "with_comments": bool(re.search(r"(?:^|[\s。，、；：])-c(?:\s|$)", flag_zone)),
+            "force_user": bool(re.search(r"(?:^|[\s。，、；：])-r(?:\s|$)", flag_zone)),
+        })
+    return tasks
 
 
-@client.on(events.NewMessage)
 async def link_handler(event):
     global BATCH_TOTAL, BATCH_COMPLETED, BATCH_FAILED, BATCH_CANCELLED
     global GLOBAL_STATUS_MESSAGE, GLOBAL_STATUS_CHAT_ID, GLOBAL_STATUS_MESSAGE_ID, GLOBAL_LAST_USER_MESSAGE_ID
@@ -5859,47 +4990,10 @@ async def link_handler(event):
     if event.raw_text.startswith("/"):
         return
 
-    # >>> 修改开始：媒体直链（m3u8 / mp4 / 图片等）下载转发
-    # 直链与 TG 链接共用同一任务队列：统一排队、状态、取消与失败列表。
-    media_urls = extract_media_urls(event.raw_text)
-    # >>> 修改开始：网页链接（yt-dlp 站点提取）
-    web_urls = extract_web_urls(event.raw_text)
-    # <<< 修改结束
-    name_match = re.search(r"\s-n\s+(.+)$", event.raw_text, re.DOTALL)
-    custom_name = name_match.group(1).strip() if name_match else None
-    # <<< 修改结束
-
-    # 一条消息中允许粘贴任意多个 Telegram 链接。
-    # 一条消息中允许粘贴任意多个 Telegram 链接。
-    links = []
-    seen = set()
-    
-    # 检查整条消息是否带有全局的 -r 强制指令
-    global_force_user = bool(re.search(r"\b-r\b", event.raw_text))
-    global_with_comments = bool(re.search(r"\b-c\b", event.raw_text))
-
-    for match in TG_LINK_RE.finditer(event.raw_text):
-        link_text = match.group(0)
-        parsed = parse_message_link(link_text)
-        if not parsed:
-            continue
-            
-        normalized = link_text.strip()
-        
-        # 如果整条消息带 -r，或者当前链接后面紧跟 -r，就给该链接字符串打上标记
-        tail = event.raw_text[match.end():]
-        if global_force_user or re.match(r"^[ \t]+-r\b", tail):
-            if not normalized.endswith(" -r"):
-                normalized += " -r"
-        if global_with_comments or re.match(r"^[ \t]+-c\b", tail):
-            if not normalized.endswith(" -c"):
-                normalized += " -c"
-                
-        if normalized not in seen:
-            seen.add(normalized)
-            links.append((normalized, parsed))
-
-    if not links and not media_urls and not web_urls:
+    # 一条消息可复制一堆任务：逐个链接切分，各带自己的 -n 名字，
+    # 按贴的顺序入队分开下载（媒体直链/网页链接/TG 链接同一队列）。
+    tasks = parse_link_tasks(event.raw_text)
+    if not tasks:
         return
 
     # 如果上一批已经全部结束，新来的链接开启新的一批统计。
@@ -5914,64 +5008,42 @@ async def link_handler(event):
     # 状态消息永远移动到“最新链接”下面。
     await create_or_move_global_status(event, force_new=True)
 
-    # >>> 修改开始：媒体直链入队（与 TG 链接同批统计、同一状态消息）
-    for media_url in media_urls:
-        media_job_id = uuid.uuid4().hex
-        media_job = TransferJob(
-            job_id=media_job_id,
-            user_id=event.sender_id,
-            link=media_url,
-            event=event,
-            kind="media",
-            custom_name=custom_name,
-        )
-        JOBS[media_job_id] = media_job
-        USER_JOBS.setdefault(event.sender_id, []).append(media_job_id)
-        BATCH_TOTAL += 1
-        await JOB_QUEUE.put(media_job)
-    # <<< 修改结束
-
-    # >>> 修改开始：网页链接入队（与直链同批统计、同一状态消息）
-    for web_url in web_urls:
-        web_job_id = uuid.uuid4().hex
-        web_job = TransferJob(
-            job_id=web_job_id,
-            user_id=event.sender_id,
-            link=web_url,
-            event=event,
-            kind="web",
-            custom_name=custom_name,
-        )
-        JOBS[web_job_id] = web_job
-        USER_JOBS.setdefault(event.sender_id, []).append(web_job_id)
-        BATCH_TOTAL += 1
-        await JOB_QUEUE.put(web_job)
-    # <<< 修改结束
-
-    for link_text, (peer, message_id) in links:
+    for task in tasks:
+        kind = task["kind"]
+        link = task["link"]
+        cached_dir = None
+        if kind == "tg":
+            parsed = parse_message_link(link)
+            if not parsed:
+                continue
+            peer, message_id = parsed
+            if task["force_user"] and not link.endswith(" -r"):
+                link += " -r"
+            if task["with_comments"] and not link.endswith(" -c"):
+                link += " -c"
+            # 评论链接尚未解析讨论群，不能用频道帖子 ID 预登记缓存
+            cached_dir = (
+                None
+                if parse_comment_id(link) is not None
+                else note_new_cache_task(peer, message_id)
+            )
         job_id = uuid.uuid4().hex
-        # >>> 修改开始：评论链接尚未解析讨论群，不能用频道帖子 ID 预登记缓存
-        cached_dir = (
-            None
-            if parse_comment_id(link_text) is not None
-            else note_new_cache_task(peer, message_id)
-        )
-        # <<< 修改结束
         job = TransferJob(
             job_id=job_id,
             user_id=event.sender_id,
-            link=link_text,
+            link=link,
             event=event,
+            kind=kind,
             cache_dir=str(cached_dir) if cached_dir else None,
-            custom_name=custom_name,
+            custom_name=task["custom_name"],
         )
         if cached_dir:
             reserve_cache(cached_dir)
-
         JOBS[job_id] = job
         USER_JOBS.setdefault(event.sender_id, []).append(job_id)
         BATCH_TOTAL += 1
         await JOB_QUEUE.put(job)
+
 
     save_persistent_queue()
     await refresh_global_status()
@@ -5982,6 +5054,7 @@ async def transfer_worker(worker_id):
 
     while True:
         job = await JOB_QUEUE.get()
+        interrupted = False
         try:
             if job.cancelled or job.status == "已取消":
                 release_cache_reservation(job.cache_dir)
@@ -6024,7 +5097,6 @@ async def transfer_worker(worker_id):
                 CURRENT_JOB_ID.reset(token)
 
             result = False
-            interrupted = False
             retryable = False
             try:
                 result = await job.task
@@ -6041,14 +5113,14 @@ async def transfer_worker(worker_id):
                 # systemd restart、机器人关闭或进程退出时：
                 # 不把当前任务转换成“失败”。保持运行中并持久化，
                 # 下一次启动会自动恢复为排队中。
-                # 但 worker 自己被取消时必须把取消传下去：吞掉会让
-                # worker 回到队列等待、main 的 gather 永远等不到，
-                # 进程假运行、队列再也不动（2026-12-25 卡死根因）。
                 interrupted = True
                 logging.warning(
                     "Job interrupted by bot shutdown/restart; preserving: %s",
                     job.job_id,
                 )
+                # worker 自己被取消时必须把取消传下去：吞掉会让
+                # worker 回到队列等待、main 的 gather 永远等不到，
+                # 进程假运行、队列再也不动（2026-12-25 卡死根因）。
                 current = asyncio.current_task()
                 if current is not None and current.cancelling():
                     job.status = "运行中"
@@ -6119,94 +5191,183 @@ async def transfer_worker(worker_id):
             # 网络/Telegram 临时中断时，worker 仍在运行则重新放回 FIFO。
             # 如果整个进程正在退出，不会执行到这里的下一轮；queue.json 已保留任务，
             # 下一次启动会自动恢复。
+            if interrupted:
+                # 进程正在退出：停 worker，不启动下一个任务。
+                # 当前任务已保留在 queue.json，下次启动自动恢复。
+                logging.info("Queue worker %s stopping (shutdown).", worker_id)
+                return
             if job.status == "排队中" and not job.cancelled:
                 await asyncio.sleep(5)
                 await JOB_QUEUE.put(job)
 
 
+# ============================================================
+# 消息分发（机器人号 TDLib updateNewMessage -> 命令/链接处理）
+# ============================================================
+COMMAND_ROUTES = [
+    (re.compile(r"^/start$"), start_handler),
+    (re.compile(r"^/target(?:\s+(-100\d+|default))?$"), target_handler),
+    (re.compile(r"^/range(?:\s+(.+))?$"), range_handler),
+    (re.compile(r"^/pauserange$"), range_pause_handler),
+    (re.compile(r"^/cancelallrange$"), range_cancelall_handler),
+    (re.compile(r"^/resume$"), range_resume_handler),
+    (re.compile(r"^/status$"), status_handler),
+    (re.compile(r"^/queue$"), queue_handler),
+    (re.compile(r"^/cancel$"), cancel_handler),
+    (re.compile(r"^/cancel_([a-f0-9]{8})$"), cancel_specific_handler),
+    (re.compile(r"^/cancelall$"), cancelall_handler),
+    (re.compile(r"^/clearqueue$"), clearqueue_handler),
+    (re.compile(r"^/failed$"), failed_handler),
+    (re.compile(r"^/retry(?:\s+(\S+))?$"), retry_handler),
+    (re.compile(r"^/clearfailed(?:\s+(\S+))?$"), clearfailed_handler),
+    (re.compile(r"^/clearcache$"), clearcache_handler),
+    (re.compile(r"^/restart$"), restart_handler),
+]
+
+
+async def dispatch_event(event):
+    text = event.raw_text or ""
+    if text.startswith("/"):
+        for pattern, handler in COMMAND_ROUTES:
+            m = pattern.match(text)
+            if m:
+                event.pattern_match = m
+                await handler(event)
+                return
+        return
+    await link_handler(event)
+
+
+def _message_text(message):
+    content = message.get("content") or {}
+    ctype = content.get("@type")
+    if ctype == "messageText":
+        return (content.get("text") or {}).get("text") or ""
+    caption = content.get("caption") or {}
+    return caption.get("text") or ""
+
+
+_main_loop = None
+
+
+def _on_bot_update(update):
+    """机器人号 TDLib 更新入口（在 TDLib 接收线程里调用，转回主循环）。"""
+    if update.get("@type") != "updateNewMessage":
+        return
+    message = update.get("message") or {}
+    if message.get("is_outgoing"):
+        return
+    text = _message_text(message)
+    if not text:
+        return
+    event = Event(message, text)
+    if bot_td is not None and bot_td.me and event.sender_id == int(bot_td.me.get("id") or 0):
+        return
+    if _main_loop is not None:
+        asyncio.run_coroutine_threadsafe(dispatch_event(event), _main_loop)
+
+
 async def register_bot_commands():
     """注册 Telegram 原生命令菜单，输入 / 时自动显示命令。"""
     commands = [
-        types.BotCommand("start", "开始使用"),
-        types.BotCommand("target", "设置转存目标"),
-        types.BotCommand("range", "区间批量转发"),
-        types.BotCommand("stop", "暂停区间转发"),
-        types.BotCommand("resume", "继续区间转发"),
-        types.BotCommand("status", "查看状态"),
-        types.BotCommand("queue", "查看任务队列"),
-        types.BotCommand("cancel", "取消一个任务"),
-        types.BotCommand("cancelall", "取消全部任务"),
-        types.BotCommand("clearqueue", "清空任务队列"),
-        types.BotCommand("failed", "查看失败任务链接"),
-        types.BotCommand("clearcache", "清理残留缓存"),
-        types.BotCommand("restart", "重启机器人（任务自动恢复）"),
+        ("start", "开始使用"),
+        ("target", "设置转存目标"),
+        ("range", "区间批量转发"),
+        ("pauserange", "暂停区间转发"),
+        ("cancelallrange", "取消区间转发并清空进度"),
+        ("resume", "继续区间转发"),
+        ("status", "查看状态"),
+        ("queue", "查看任务队列"),
+        ("cancel", "取消一个任务"),
+        ("cancelall", "取消全部任务"),
+        ("clearqueue", "清空任务队列"),
+        ("failed", "查看失败任务链接"),
+        ("clearfailed", "清空失败记录"),
+        ("clearcache", "清理残留缓存"),
+        ("restart", "重启机器人（任务自动恢复）"),
     ]
 
     try:
-        await client(
-            functions.bots.SetBotCommandsRequest(
-                scope=types.BotCommandScopeDefault(),
-                lang_code="",
-                commands=commands,
-            )
-        )
+        await bot_td.call({
+            "@type": "setCommands",
+            "scope": {"@type": "botCommandScopeDefault"},
+            "language_code": "",
+            "commands": [
+                {"@type": "botCommand", "command": name, "description": desc}
+                for name, desc in commands
+            ],
+        })
         logging.info("Telegram bot command menu registered.")
     except Exception:
         logging.exception("Failed to register Telegram bot command menu.")
 
 
-# ============================================================
-# 启动
-# ============================================================
-# >>> 修改开始：提供内置用户 Session String 生成模式，无需另建脚本
-async def generate_user_session():
-    if API_ID == 12345678 or API_HASH == "PUT_YOUR_API_HASH_HERE":
-        raise RuntimeError(
-            "请先在配置文件 /etc/tg-media-bot/config.json 中填写真实 API_ID 和 API_HASH，再运行 --login-user。"
-        )
-
-    login_client = TelegramClient(
-        StringSession(),
-        API_ID,
-        API_HASH,
-    )
-    try:
-        await login_client.start()
-        me = await login_client.get_me()
-        session_string = login_client.session.save()
-        print("\n登录成功。以下是 USER_SESSION_STRING，请妥善保管：\n")
-        print(session_string)
-        print("\n账号：@%s（ID：%s）" % (me.username or "无用户名", me.id))
-        print("将字符串填入 /etc/tg-media-bot/config.json 的 USER_SESSION_STRING，并把 ENABLE_USER_LOGIN 改为 true。")
-    finally:
-        await login_client.disconnect()
-# <<< 修改结束
-
-
 def check_external_tools():
     """启动自检：媒体下载依赖的外部命令缺失时在日志里写明影响。
 
-    ffmpeg/ffprobe/curl 缺失会影响全部直链下载；openssl 仅在
-    AES-128 加密 m3u8 走逐分片回退时才用到；yt-dlp 仅 mpd 与
-    单文件直链用到。缺失不阻止机器人启动，只打警告。
+    ffmpeg/ffprobe/curl/yt-dlp 缺失会影响直链与网页下载。
+    缺失不阻止机器人启动，只打警告。
     """
     tools = {
-        "ffmpeg": "直链下载与视频切片",
+        "ffmpeg": "视频切片与 yt-dlp 拉流",
         "ffprobe": "读取视频时长/尺寸",
-        "curl": "直链与 HLS 分片下载",
-        "openssl": "AES-128 加密 m3u8 的分片解密",
+        "curl": "图片直链下载",
     }
     for name, usage in tools.items():
         if shutil.which(name) is None:
             logging.warning("外部命令缺失：%s（影响：%s）", name, usage)
     # yt-dlp 是以当前 Python 的模块方式调用的（-m yt_dlp），查模块而非命令
     if importlib.util.find_spec("yt_dlp") is None:
-        logging.warning("外部命令缺失：yt-dlp 模块（影响：mpd 与单文件直链下载）")
+        logging.warning("外部命令缺失：yt-dlp 模块（影响：m3u8/mpd/单文件直链与网页下载）")
+
+
+# ============================================================
+# 启动
+# ============================================================
+async def init_clients():
+    """启动两个 TDLib 客户端。
+
+    机器人号登录失败直接抛错（机器人本体不可用）；个人号未登录或
+    被占用时降级为仅机器人号模式，只打日志不抛错。
+    注意：个人号没登录过时不要创建它的 TDLib 客户端——客户端会占住
+    数据库，反而让 td_login.py 打不开；登录完成后重启机器人即可启用。
+    """
+    global bot_td, user_td, USER_SESSION_LOCKED, _main_loop
+
+    _main_loop = asyncio.get_running_loop()
+
+    bot_td = TdClient("bot", TDLIB_ROOT / "bot", API_ID, API_HASH,
+                      bot_token=BOT_TOKEN)
+    if not await bot_td.start():
+        raise RuntimeError("机器人号 TDLib 登录失败，请检查 BOT_TOKEN。")
+    bot_td.on_update(_on_bot_update)
+
+    if not _td_user_has_login():
+        user_td = None
+        logging.warning(
+            "个人号 TDLib 未登录：请先在服务器上运行 td_login.py 登录一次，"
+            "然后重启机器人；在此之前评论区、-r 强制、/range 不可用。")
+        return
+
+    if not acquire_user_session_lock():
+        # 个人号已被另一个进程占用：本进程不再重复开启，机器人本体继续运行。
+        USER_SESSION_LOCKED = True
+        user_td = None
+        logging.error(
+            "个人号会话已被另一个进程占用，本进程不再重复开启个人号；"
+            "需要个人号的功能（评论区等）在本进程不可用。"
+        )
+        return
+
+    user_td = TdClient("user", TDLIB_ROOT / "user", API_ID, API_HASH)
+    if not await user_td.start():
+        logging.warning(
+            "个人号 TDLib 启动未就绪（needs_login=%s），降级为仅机器人号模式。",
+            user_td.needs_login,
+        )
 
 
 async def main():
-    global user_client, USER_SESSION_LOCKED
-
     setup_logging()
     check_external_tools()
     acquire_single_instance()
@@ -6216,86 +5377,15 @@ async def main():
         load_users()
     )
 
-    logging.info(
-        "Starting Telegram media transfer bot..."
-    )
+    logging.info("Starting Telegram media transfer bot (TDLib)...")
+    logging.info("Cache limit: %s GB", MAX_CACHE_GB)
+    logging.info("Video split size: %s MB", SPLIT_SIZE_MB)
+    logging.info("Album probe radius: %s", GROUP_PROBE_RADIUS)
+    logging.info("Max concurrent tasks: %s", MAX_CONCURRENT_TASKS)
 
-    logging.info(
-        "Cache limit: %s GB",
-        MAX_CACHE_GB,
-    )
-
-    logging.info(
-        "Video split size: %s MB",
-        SPLIT_SIZE_MB,
-    )
-
-    logging.info(
-        "Album probe radius: %s",
-        GROUP_PROBE_RADIUS,
-    )
-
-    logging.info(
-        "Max concurrent tasks: %s",
-        MAX_CONCURRENT_TASKS,
-    )
-
-    await client.start(
-        bot_token=BOT_TOKEN
-    )
-
-    # >>> 修改开始：按开关连接并验证普通用户 Session（个人号全局只连接一个）
-    if ENABLE_USER_LOGIN:
-        if user_client is None:
-            raise RuntimeError(
-                "已启用用户登录，但 USER_SESSION_STRING 为空。"
-            )
-        if user_client.is_connected():
-            logging.info(
-                "Optional user session already connected; skip duplicate connect."
-            )
-        elif not acquire_user_session_lock():
-            # 个人号已被另一个进程占用：本进程不再重复开启，避免同一会话
-            # 被两处使用导致被 Telegram 作废；机器人本体继续运行。
-            USER_SESSION_LOCKED = True
-            user_client = None
-            logging.error(
-                "个人号会话已被另一个进程占用，本进程不再重复开启个人号；"
-                "需要个人号的功能（评论区等）在本进程不可用。"
-            )
-        else:
-            try:
-                await user_client.connect()
-            except AuthKeyDuplicatedError:
-                USER_SESSION_LOCKED = True
-                user_client = None
-                logging.error(
-                    "Telegram 报告个人号会话已被其他地方使用"
-                    "（AuthKeyDuplicatedError），本进程不再重复开启个人号；"
-                    "请确认没有其他服务器或进程在用同一个会话字符串。"
-                )
-            if user_client is not None:
-                if not await user_client.is_user_authorized():
-                    await user_client.disconnect()
-                    raise RuntimeError(
-                        "USER_SESSION_STRING 未授权或已失效，请重新生成 Session String。"
-                    )
-                user_me = await user_client.get_me()
-                logging.info(
-                    "Optional user session enabled: user_id=%s username=%s",
-                    user_me.id,
-                    user_me.username or "(no username)",
-                )
-    else:
-        logging.info("Optional user session disabled; using bot client for source reads.")
-    # <<< 修改结束
-
-    me = await client.get_me()
+    await init_clients()
 
     await register_bot_commands()
-
-    # 后台预热 TDLib 高速下载引擎，两个号的状态都会打到日志里（不阻塞启动）
-    asyncio.create_task(_init_tdlib_engines())
 
     # 从磁盘恢复任务：上次“运行中”统一回到排队，完整 ready=True 缓存可直接复用，
     # 未完成缓存会在 run_transfer 中被清理并重新下载。
@@ -6306,26 +5396,21 @@ async def main():
         for job in restored_jobs:
             await JOB_QUEUE.put(job)
         try:
-            # 找到这行！把里面的 force_new=False 改成 True！
-            await create_or_move_global_status(force_new=True) 
+            await create_or_move_global_status(force_new=True)
             await refresh_global_status()
         except Exception:
             logging.exception("Failed to restore global status message.")
 
-    logging.info(
-        "Bot started: @%s",
-        me.username or me.id,
-    )
+    me = bot_td.me or {}
+    username = me.get("username")
+    if not username:
+        usernames = me.get("usernames") or {}
+        active = usernames.get("active_usernames") or []
+        username = active[0] if active else me.get("id")
 
-    logging.info(
-        "Restored persistent jobs: %s",
-        len(restored_jobs),
-    )
-
-    logging.info(
-        "Starting FIFO queue workers: %s",
-        MAX_CONCURRENT_TASKS,
-    )
+    logging.info("Bot started: @%s", username)
+    logging.info("Restored persistent jobs: %s", len(restored_jobs))
+    logging.info("Starting FIFO queue workers: %s", MAX_CONCURRENT_TASKS)
 
     for worker_id in range(1, MAX_CONCURRENT_TASKS + 1):
         QUEUE_WORKERS.append(
@@ -6334,24 +5419,19 @@ async def main():
             )
         )
 
-    logging.info(
-        "Waiting for Telegram message links..."
-    )
+    logging.info("Waiting for Telegram message links...")
 
     try:
-        await client.run_until_disconnected()
+        await asyncio.Event().wait()
     finally:
         logging.info("Stopping queue workers...")
-        # 兜底硬退出：TDLib 非守护线程可能让进程退不掉、systemd 显示
-        # 假运行。清理超过 10 秒直接退出，队列已持久化、重启自动恢复，
-        # systemd Restart=always 会把进程拉回来。
+
+        # 退出清理超 10 秒硬退出兜底：队列已存盘、重启自动恢复，
+        # 不让进程假运行堵住 systemd 拉起（2026-12-25 卡死修复）。
         def _force_exit():
             logging.error("Shutdown cleanup timed out; forcing exit.")
             os._exit(0)
         threading.Timer(10, _force_exit).start()
-
-        for engine in list(_td_engines.values()):
-            engine.close()
 
         for worker in QUEUE_WORKERS:
             worker.cancel()
@@ -6363,19 +5443,14 @@ async def main():
 
         QUEUE_WORKERS.clear()
 
-        # >>> 修改开始：正常退出时关闭可选用户客户端
-        if user_client is not None and user_client.is_connected():
-            await user_client.disconnect()
-        # <<< 修改结束
+        # 退出时优雅关闭 TDLib 客户端，避免原生线程在进程退出时崩溃。
+        for td in (user_td, bot_td):
+            if td is not None:
+                td.close()
 
 
-# >>> 修改开始：--login-user 用于一次性生成普通账号 StringSession
 if __name__ == "__main__":
     try:
-        if "--login-user" in sys.argv:
-            asyncio.run(generate_user_session())
-        else:
-            asyncio.run(main())
+        asyncio.run(main())
     except KeyboardInterrupt:
         print("Bot stopped.")
-# <<< 修改结束
