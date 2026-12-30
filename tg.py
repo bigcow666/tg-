@@ -29,9 +29,20 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SERVICE = "tg-media-bot"
+# 管理脚本自身版本：四段数字，每次推送末位 +1，与机器人 VERSION 同步递增。
+SCRIPT_VERSION = "1.0.0.1"
+REMOTE_SCRIPT_URL = (
+    "https://raw.githubusercontent.com/bigcow666/tg-/main/tg.py"
+)
+# 自更新走 GitHub API (缓存60秒), 不走 raw CDN (缓存300秒), 与 s.sh 同口径
+REMOTE_SCRIPT_API_URL = (
+    "https://api.github.com/repos/bigcow666/tg-/contents/tg.py?ref=main"
+)
+SELF_UPDATE_GUARD = "TG_SELF_UPDATED"
 
 
 def app_dir():
@@ -39,6 +50,88 @@ def app_dir():
     if (here / "telegram_media_bot.py").exists():
         return here
     return Path("/root/tg_media_bot")
+
+
+def installed_version(app=None):
+    """读已安装 telegram_media_bot.py 的 VERSION 常量（不 import，避免副作用）。
+
+    旧版无 VERSION 或文件不存在时返回 None，菜单显示未知/旧版无版本号。
+    """
+    bot_file = (app or app_dir()) / "telegram_media_bot.py"
+    try:
+        text = bot_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    match = re.search(r'^VERSION\s*=\s*["\']([\d.]+)["\']', text, re.M)
+    return match.group(1) if match else None
+
+
+def version_label(app=None):
+    version = installed_version(app)
+    return version if version else "未知（旧版无版本号）"
+
+
+REMOTE_VERSION_URL = (
+    "https://raw.githubusercontent.com/bigcow666/tg-/main/"
+    "telegram_media_bot.py"
+)
+_remote_version_cache = {"checked": False, "version": None}
+
+
+def parse_version(text):
+    """从源码文本解析 VERSION，返回 (四段元组, 字符串) 或 None。"""
+    match = re.search(r'^VERSION\s*=\s*["\']([\d.]+)["\']', text or "", re.M)
+    if not match:
+        return None
+    parts = match.group(1).split(".")
+    if not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts), match.group(1)
+
+
+def remote_version(fetch=None):
+    """拉 GitHub 最新 VERSION，短超时、失败静默返回 None，不阻塞菜单。
+
+    fetch 可注入便于桩测：fetch(url, timeout) -> bytes/str。
+    结果按进程缓存，菜单重绘不重复拉；快速更新后清缓存。
+    """
+    if fetch is None and _remote_version_cache["checked"]:
+        return _remote_version_cache["version"]
+    version = None
+    try:
+        if fetch is None:
+            import urllib.request
+            data = urllib.request.urlopen(
+                REMOTE_VERSION_URL, timeout=3).read()
+        else:
+            data = fetch(REMOTE_VERSION_URL, 3)
+        text = data.decode("utf-8", "ignore") if isinstance(data, bytes) else str(data)
+        parsed = parse_version(text)
+        version = parsed[1] if parsed else None
+    except Exception:
+        version = None
+    if fetch is None:
+        _remote_version_cache["checked"] = True
+        _remote_version_cache["version"] = version
+    return version
+
+
+def version_status_lines(app=None, fetch=None):
+    """菜单头版本行：当前/最新/有新版本或已是最新；离线检查失败不阻塞。"""
+    current = installed_version(app)
+    latest = remote_version(fetch=fetch)
+    lines = [f"  当前版本: {current or '未知（旧版无版本号）'}"]
+    if latest is None:
+        lines.append("  最新版本: 检查失败（离线或网络异常，不影响使用）")
+        return lines
+    lines.append(f"  最新版本: {latest}")
+    cur = parse_version(f'VERSION = "{current}"') if current else None
+    new = parse_version(f'VERSION = "{latest}"')
+    if cur is None or (new and new[0] > cur[0]):
+        lines.append("  ⚠️ 有新版本可更新，选 [1] 更新")
+    else:
+        lines.append("  ✅ 已是最新版本")
+    return lines
 
 
 def config_path():
@@ -231,6 +324,7 @@ def pause_return():
 
 
 def view_status(cfg):
+    print(f"  机器人版本            : {version_label()}")
     print(f"  服务状态              : {service_state()}")
     show_config(cfg)
 
@@ -311,7 +405,8 @@ def fast_update():
     配置、登录、缓存不动；依赖有新增时再跑完整安装。"""
     import urllib.request
     app = app_dir()
-    print(">>> 正在拉取最新程序文件...")
+    old_version = version_label(app)
+    print(f">>> 当前版本：{old_version}，正在拉取最新程序文件...")
     for name in PROGRAM_FILES:
         url = f"https://raw.githubusercontent.com/bigcow666/tg-/main/{name}"
         try:
@@ -341,12 +436,15 @@ def fast_update():
     except OSError:
         pass
     restart_now()
-    print("✅ 更新完成（配置沿用，未清空）。")
+    _remote_version_cache["checked"] = False
+    _remote_version_cache["version"] = None
+    print(f"✅ 更新完成：{old_version} → {version_label(app)}（配置沿用，未清空）。")
 
 
 def install_bot(installed):
     if installed:
         print("--------------------------------------------------")
+        print(f"  当前版本：{version_label()}")
         print("  [1] 快速更新（只拉程序文件、补缺失依赖，几秒）")
         print("  [2] 完整安装（apt/pip 全升级，几分钟，配置沿用）")
         print("  [0] 取消，返回主菜单")
@@ -416,6 +514,116 @@ def uninstall_bot(path):
     raise SystemExit(0)
 
 
+def _atomic_write(path, data):
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def self_update(fetch=None, self_path=None, argv=None, environ=None,
+                exec_fn=None, app=None):
+    """每次输入 tg 先自查最新管理脚本，与 s.sh 同口径。
+
+    GitHub API 优先、raw 兜底；只认版本号：远端更高才原子替换自身+
+    同步快捷命令并重执行，等于只同步快捷命令，低于是缓存旧版不替换。
+    离线/超时/远程不合法静默用旧版。重执行带 TG_SELF_UPDATED=1 防循环。
+    app 可注入便于桩测（程序目录副本同步目标）。
+    """
+    environ = os.environ if environ is None else environ
+    if environ.get(SELF_UPDATE_GUARD) == "1":
+        return False
+    self_path = Path(self_path) if self_path else Path(__file__).resolve()
+    if not self_path.is_file():
+        return False
+    try:
+        local = self_path.read_bytes()
+    except OSError:
+        return False
+    try:
+        if fetch is None:
+            import time
+            import urllib.request
+            req = urllib.request.Request(
+                REMOTE_SCRIPT_API_URL,
+                headers={"Accept": "application/vnd.github.raw+json",
+                         "Cache-Control": "no-cache",
+                         "User-Agent": "tg-self-update"})
+            try:
+                data = urllib.request.urlopen(req, timeout=8).read()
+            except Exception:
+                url = f"{REMOTE_SCRIPT_URL}?x={int(time.time())}"
+                data = urllib.request.urlopen(url, timeout=8).read()
+        else:
+            data = fetch(REMOTE_SCRIPT_API_URL, 8)
+    except Exception:
+        return False
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if not data:
+        return False
+    text = data.decode("utf-8", "ignore")
+    if "def main(" not in text or "tg-media-bot" not in text:
+        return False
+    try:
+        compile(text, "tg.py", "exec")
+    except SyntaxError:
+        return False
+    remote = re.search(r'^SCRIPT_VERSION\s*=\s*["\']([\d.]+)["\']',
+                       text, re.M)
+    local_v = re.search(rb'^SCRIPT_VERSION\s*=\s*["\']([\d.]+)["\']',
+                        local, re.M)
+    def tup(v):
+        return tuple(int(p) for p in v.split(".")) if v else None
+    remote_v = tup(remote.group(1)) if remote else None
+    cur_v = tup(local_v.group(1).decode()) if local_v else None
+    if (remote_v or (0,)) < (cur_v or (0,)):
+        print(f"远端拉到旧版 v{remote.group(1) if remote else '?'} "
+              f"(缓存未刷新), 当前 v{SCRIPT_VERSION} 继续")
+        return False
+    shortcut = Path(environ.get("TG_SHORTCUT_PATH", "/usr/local/bin/tg"))
+    if (remote_v or (0,)) == (cur_v or (0,)):
+        try:
+            if shortcut.resolve() != self_path.resolve() and (
+                    not shortcut.exists()
+                    or shortcut.read_bytes() != local):
+                _atomic_write(shortcut, local)
+        except OSError:
+            pass
+        return False
+    print(f"脚本已自更新到 v{remote.group(1) if remote else '?'}")
+    try:
+        _atomic_write(self_path, data)
+        for other in (shortcut, (app or app_dir()) / "tg.py"):
+            try:
+                if other.resolve() != self_path.resolve() and (
+                        not other.exists() or other.read_bytes() != data):
+                    _atomic_write(other, data)
+            except OSError:
+                pass
+    except OSError:
+        return False
+    env = dict(environ)
+    env[SELF_UPDATE_GUARD] = "1"
+    args = [sys.executable, str(self_path)] + list(
+        sys.argv[1:] if argv is None else argv)
+    if exec_fn is not None:
+        exec_fn(sys.executable, args, env)
+        return True
+    os.execve(sys.executable, args, env)
+    return True
+
+
 def ensure_shortcut():
     """菜单打开时同步 tg 快捷命令：缺了补上，旧了刷新到当前版本，
     保证输入 tg 打开的和刚拉取的 tg.py 是同一版。"""
@@ -441,6 +649,7 @@ def ensure_shortcut():
 
 
 def main():
+    self_update()
     ensure_shortcut()
     path = config_path()
     cfg = load_config(path)
@@ -449,8 +658,10 @@ def main():
         installed = cfg is not None
         subprocess.run(["clear"], check=False)
         print("==================================================")
-        print("          tg媒体转发机器人 管理菜单")
+        print(f"          tg媒体转发机器人 管理菜单 v{SCRIPT_VERSION}")
         print("  GitHub  : https://github.com/bigcow666/tg-")
+        for line in version_status_lines():
+            print(line)
         print("  快捷命令: 随时在终端输入 tg 呼出本菜单")
         if installed:
             print(f"  服务状态: {service_state()}    目标频道: {cfg.get('DEFAULT_TARGET_CHAT_ID')}")

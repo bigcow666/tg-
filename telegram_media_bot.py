@@ -44,6 +44,10 @@ from td_client import (
 # ============================================================
 # 配置
 # ============================================================
+# 机器人版本号：四段数字，每次推送末位 +1（1.0.0.1 -> 1.0.0.2）。
+# 启动日志、/start、/status、队列总状态都显示它，一眼分清当前版与新版。
+VERSION = "1.0.0.1"
+
 API_ID = 12345678
 API_HASH = "PUT_YOUR_API_HASH_HERE"
 BOT_TOKEN = "PUT_YOUR_BOT_TOKEN_HERE"
@@ -655,7 +659,7 @@ def queue_status_text():
     queued = sum(1 for job in JOBS.values() if job.status == "排队中" and not job.cancelled)
 
     lines = [
-        "📋 转存任务",
+        f"📋 转存任务（版本：{VERSION}）",
         "━━━━━━━━━━━━",
         f"⚡ TDLib 高速下载：{_tdlib_status_text()}",
         f"总任务：{BATCH_TOTAL}",
@@ -4295,7 +4299,7 @@ async def start_handler(event):
     get_user(event.sender_id)
 
     await event.reply(
-        "媒体转存 Bot\n\n"
+        f"媒体转存 Bot（版本：{VERSION}）\n\n"
         "直接发送 Telegram 消息链接即可转存。\n\n"
         "【控制命令】\n"
         "/target - 设置你的目标频道\n"
@@ -4613,6 +4617,7 @@ async def status_handler(event):
             queued += 1
 
     await event.reply(
+        f"版本：{VERSION}\n"
         f"目标频道：{user['target']}\n"
         f"缓存：{cache_size_gb():.2f}/{MAX_CACHE_GB} GB\n"
         f"视频分片阈值：{SPLIT_SIZE_MB} MB\n"
@@ -5435,7 +5440,7 @@ async def main():
         load_users()
     )
 
-    logging.info("Starting Telegram media transfer bot (TDLib)...")
+    logging.info("Starting Telegram media transfer bot (TDLib) v%s...", VERSION)
     logging.info("Cache limit: %s GB", MAX_CACHE_GB)
     logging.info("Video split size: %s MB", SPLIT_SIZE_MB)
     logging.info("Album probe radius: %s", GROUP_PROBE_RADIUS)
@@ -5466,7 +5471,7 @@ async def main():
         active = usernames.get("active_usernames") or []
         username = active[0] if active else me.get("id")
 
-    logging.info("Bot started: @%s", username)
+    logging.info("Bot started: @%s (v%s)", username, VERSION)
     logging.info("Restored persistent jobs: %s", len(restored_jobs))
     logging.info("Starting FIFO queue workers: %s", MAX_CONCURRENT_TASKS)
 
