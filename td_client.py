@@ -19,6 +19,71 @@ except Exception:  # pragma: no cover
 
 _td_log_configured = False
 
+# 下载/上传卡死口径（同口径）：零进展上限、速率窗口、速率下限、轮询间隔。
+STALL_ZERO_SECONDS = 120
+STALL_WINDOW_SECONDS = 60
+STALL_MIN_RATE = 50 * 1024
+STALL_POLL_SECONDS = 10
+
+
+def _as_int(value, default=0):
+    """TDLib int64 字段可能是字符串（真实形状），统一转 int。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class StallTracker:
+    """进度卡死判定：零进展超时，或窗口平均速率低于下限（trickle）。
+
+    样本只记进展增长点；进度回退（重下/重传）时重置样本，
+    避免旧样本让新进度永远不更新（2026-12-30 卡死审计）。
+    """
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.size = 0
+        self.at = time.monotonic()
+        self.samples = [(self.at, 0)]
+
+    def update(self, size):
+        size = _as_int(size)
+        now = time.monotonic()
+        if size < self.size:
+            self.size = size
+            self.at = now
+            self.samples = [(now, size)]
+            return
+        if size > self.size:
+            self.size = size
+            self.at = now
+            self.samples.append((now, size))
+            while (len(self.samples) > 2
+                   and self.samples[1][0] <= now - STALL_WINDOW_SECONDS):
+                self.samples.pop(0)
+
+    def reset(self):
+        self.at = time.monotonic()
+        self.samples = [(self.at, self.size)]
+
+    def stalled(self, now=None):
+        if not self.enabled:
+            return False
+        now = time.monotonic() if now is None else now
+        if now - self.at >= STALL_ZERO_SECONDS:
+            return True
+        old = None
+        for t, size in self.samples:
+            if t <= now - STALL_WINDOW_SECONDS:
+                old = (t, size)
+            else:
+                break
+        if old is None:
+            return False
+        gained = self.samples[-1][1] - old[1]
+        return 0 < gained < STALL_MIN_RATE * (now - old[0])
+
 # tdjson 的 td_receive 是全局队列（签名 td_receive(timeout)，不带 client_id），
 # 且不允许两个线程同时调用。所以全进程只起一个接收线程，
 # 按响应里的 @client_id 把消息分发给对应的 TdClient。
@@ -255,23 +320,24 @@ class TdClient:
         t = update.get("@type")
         if t == "updateFile":
             f = update.get("file") or {}
-            cb = self._file_cbs.get(f.get("id"))
+            cb = self._file_cbs.get(_as_int(f.get("id"), -1))
             if cb is not None:
                 try:
                     cb(f)
                 except Exception:
-                    pass
+                    logging.exception(
+                        "TDLib(%s) updateFile callback failed", self.name)
             return
         if t in ("updateMessageSendSucceeded", "updateMessageSendFailed"):
             msg = update.get("message") or {}
-            chat_id = msg.get("chat_id")
-            old_id = update.get("old_message_id")
+            chat_id = _as_int(msg.get("chat_id"))
+            old_id = _as_int(update.get("old_message_id"), -1)
             if t == "updateMessageSendSucceeded":
                 outcome = msg
             else:
                 outcome = TdError(update.get("error") or {})
             fut = None
-            for key in ((chat_id, msg.get("id")), (chat_id, old_id)):
+            for key in ((chat_id, _as_int(msg.get("id"))), (chat_id, old_id)):
                 if key in self._send_waiters:
                     fut = self._send_waiters.pop(key)
                     break
@@ -282,8 +348,8 @@ class TdClient:
                     self._resolve(fut, outcome)
             else:
                 # 发送方还没来得及登记等待者：先把结果存下，登记时直接取
-                for key in ((chat_id, msg.get("id")), (chat_id, old_id)):
-                    if key[1] is not None:
+                for key in ((chat_id, _as_int(msg.get("id"))), (chat_id, old_id)):
+                    if key[1] not in (None, -1):
                         self._send_results[key] = outcome
             return
         for fn in self._update_handlers:
@@ -497,29 +563,19 @@ class TdClient:
         file_obj = extract_file(msg)
         if file_obj is None:
             raise TdError({"code": 0, "message": "message has no file"})
-        file_id = file_obj["id"]
-        total = file_obj.get("size") or 0
+        file_id = _as_int(file_obj["id"])
+        total = _as_int(file_obj.get("size"))
         done = asyncio.get_running_loop().create_future()
         state = {"path": None}
-        progress = {"size": 0, "at": time.monotonic(), "samples": []}
+        tracker = StallTracker()
 
         def _cb(f):
             local = f.get("local") or {}
-            downloaded = local.get("downloaded_size") or 0
-            if downloaded > progress["size"]:
-                if not progress["samples"]:
-                    progress["samples"] = [(time.monotonic(), downloaded)]
-                progress["size"] = downloaded
-                progress["at"] = time.monotonic()
-                progress["samples"].append(
-                    (progress["at"], downloaded))
-                while (len(progress["samples"]) > 2
-                       and progress["samples"][1][0]
-                       <= progress["at"] - 60):
-                    progress["samples"].pop(0)
+            downloaded = _as_int(local.get("downloaded_size"))
+            tracker.update(downloaded)
             if progress_cb is not None:
                 try:
-                    progress_cb(downloaded, f.get("size") or total)
+                    progress_cb(downloaded, _as_int(f.get("size")) or total)
                 except Exception:
                     pass
             if local.get("is_downloading_completed"):
@@ -565,33 +621,22 @@ class TdClient:
                 try:
                     await asyncio.wait_for(
                         asyncio.shield(done),
-                        timeout=min(10, remaining))
+                        timeout=min(STALL_POLL_SECONDS, remaining))
                     return Path(state["path"])
                 except asyncio.TimeoutError:
                     if done.done():
                         return Path(state["path"])
-                    now = time.monotonic()
-                    slow = False
-                    old_sample = None
-                    for t, size in progress["samples"]:
-                        if t <= now - 60:
-                            old_sample = (t, size)
-                        else:
-                            break
-                    if old_sample and progress["samples"]:
-                        gained = progress["samples"][-1][1] - old_sample[1]
-                        slow = 0 < gained < 50 * 1024 * (now - old_sample[0])
-                    if now - progress["at"] < 120 and not slow:
+                    if not tracker.stalled():
                         continue
                     if restarts >= 3:
                         raise asyncio.TimeoutError(
                             f"download stalled: file_id={file_id} "
-                            f"at {progress['size']} bytes")
+                            f"at {tracker.size} bytes")
                     restarts += 1
                     logging.warning(
                         "Download stalled at %s bytes, restarting "
                         "(%s/3): file_id=%s",
-                        progress["size"], restarts, file_id)
+                        tracker.size, restarts, file_id)
                     try:
                         await self.call({
                             "@type": "cancelDownloadFile",
@@ -600,9 +645,7 @@ class TdClient:
                         })
                     except Exception:
                         pass
-                    progress["at"] = time.monotonic()
-                    progress["samples"] = [
-                        (progress["at"], progress["size"])]
+                    tracker.reset()
                     path = await _start()
                     if path:
                         return Path(path)
@@ -613,7 +656,8 @@ class TdClient:
 
     def _register_send_waiter(self, msg):
         fut = asyncio.get_running_loop().create_future()
-        self._send_waiters[(msg.get("chat_id"), msg.get("id"))] = fut
+        self._send_waiters[(_as_int(msg.get("chat_id")),
+                            _as_int(msg.get("id")))] = fut
         return fut
 
     async def _send_and_wait(self, obj, timeout=7200):
@@ -621,13 +665,19 @@ class TdClient:
         res = await self.call(obj)
         return await self._await_send_result(res, timeout=timeout)
 
-    async def _await_send_result(self, res, timeout=7200):
-        """等一条已发出（pending）消息的发送结果，返回最终 message。"""
+    async def _await_send_result(self, res, timeout=7200,
+                                 stall_tracker=None, cancel_on_stall=True):
+        """等一条已发出（pending）消息的发送结果，返回最终 message。
+
+        stall_tracker 给出时按下载同口径检测上传卡死：零进展/低速
+        超限就取消该待发消息并抛 TdError("upload stalled ...")，
+        不再干等 7200 秒占满单 worker（2026-12-30 卡死）。
+        """
         _raise_if_send_failed(res)
         state = (res.get("sending_state") or {}).get("@type")
         if state != "messageSendingStatePending":
             return res
-        key = (res.get("chat_id"), res.get("id"))
+        key = (_as_int(res.get("chat_id")), _as_int(res.get("id")))
         # 成功/失败更新可能比这里先到（已存进 _send_results），先查再登记，
         # 登记后再查一次，整段同步执行不留竞态窗口
         cached = self._send_results.pop(key, None)
@@ -640,10 +690,38 @@ class TdClient:
             if isinstance(cached, TdError):
                 raise cached
             return cached
-        try:
-            return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
-            raise TdError({"code": 0, "message": "send timeout"})
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._send_waiters.pop(key, None)
+                raise TdError({"code": 0, "message": "send timeout"})
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(fut),
+                    timeout=min(STALL_POLL_SECONDS, remaining))
+            except asyncio.TimeoutError:
+                if fut.done():
+                    return fut.result()
+                if stall_tracker is not None and stall_tracker.stalled():
+                    self._send_waiters.pop(key, None)
+                    logging.warning(
+                        "Upload stalled at %s bytes, cancelling message %s",
+                        stall_tracker.size, key)
+                    if cancel_on_stall:
+                        try:
+                            await self.delete_messages(key[0], [key[1] >> 20])
+                            logging.warning(
+                                "Upload stall cancelled message id=%s chat=%s",
+                                key[1] >> 20, key[0])
+                        except Exception:
+                            logging.exception(
+                                "Upload stall cancel FAILED id=%s chat=%s; "
+                                "original may still arrive", key[1] >> 20, key[0])
+                    raise TdError({
+                        "code": 0,
+                        "message": f"upload stalled at {stall_tracker.size} bytes",
+                    })
 
     async def send_text(self, chat_id, text, reply_to_message_id=None,
                         disable_preview=True):
@@ -669,7 +747,7 @@ class TdClient:
         # 必须等发送成功再返回：sendMessage 直接返回的是临时 ID 的待发
         # 消息，成功后 TDLib 会换成正式 ID；存临时 ID 会让后续编辑/删除
         # 全部报 Message not found（2026-12-09 真机日志证实）。
-        return await self._send_and_wait(obj)
+        return await self._send_and_wait(obj, timeout=120)
 
     async def edit_text(self, chat_id, message_id, text,
                         disable_preview=True):
@@ -706,11 +784,17 @@ class TdClient:
         for m in messages:
             fobj = extract_file(m)
             if fobj and fobj.get("id") is not None:
-                entries.append({"id": fobj["id"],
-                                "size": fobj.get("size") or 0,
-                                "uploaded": 0})
+                remote = fobj.get("remote") or {}
+                entries.append({"id": _as_int(fobj["id"]),
+                                "size": _as_int(fobj.get("size")),
+                                "uploaded": _as_int(
+                                    remote.get("uploaded_size"))})
+        tracker = StallTracker(enabled=bool(entries))
+        tracker.update(sum(e["uploaded"] for e in entries))
         if not entries:
-            return lambda: None
+            stop = lambda: None
+            stop.tracker = tracker
+            return stop
         total = sum(e["size"] for e in entries)
 
         def _make_cb(entry):
@@ -720,8 +804,9 @@ class TdClient:
                 if remote.get("is_uploading_completed"):
                     up = entry["size"] or up or 0
                 if up is not None:
-                    entry["uploaded"] = max(entry["uploaded"], int(up))
+                    entry["uploaded"] = _as_int(up)
                 uploaded = sum(e["uploaded"] for e in entries)
+                tracker.update(uploaded)
                 active = next(
                     (i for i, e in enumerate(entries)
                      if e["uploaded"] < (e["size"] or 0)),
@@ -739,6 +824,7 @@ class TdClient:
             for e in entries:
                 self._file_cbs.pop(e["id"], None)
 
+        _stop.tracker = tracker
         return _stop
 
     async def send_content(self, chat_id, content, reply_to_message_id=None,
@@ -759,13 +845,12 @@ class TdClient:
         state = (res.get("sending_state") or {}).get("@type")
         if state != "messageSendingStatePending":
             return res
-        stop = (self.track_uploads([res], progress_cb)
-                if progress_cb else None)
+        stop = self.track_uploads([res], progress_cb or (lambda *a: None))
         try:
-            return await self._await_send_result(res)
+            return await self._await_send_result(
+                res, stall_tracker=stop.tracker)
         finally:
-            if stop is not None:
-                stop()
+            stop()
 
     async def send_album(self, chat_id, contents, reply_to_message_id=None):
         obj = {
@@ -781,31 +866,57 @@ class TdClient:
             }
         return await self.call(obj)
 
-    async def wait_message_sent(self, msg, timeout=7200):
+    async def wait_message_sent(self, msg, timeout=7200,
+                                stall_tracker=None, cancel_on_stall=True):
         """等一条已发出（pending）消息的发送结果，返回最终 message。
 
         与 _send_and_wait 共用同一套等待者/结果缓存机制，供
         sendMessageAlbum 等批量发送在拿到消息列表后逐个确认结果。
         """
-        _raise_if_send_failed(msg)
-        state = (msg.get("sending_state") or {}).get("@type")
-        if state != "messageSendingStatePending":
-            return msg
-        key = (msg.get("chat_id"), msg.get("id"))
-        cached = self._send_results.pop(key, None)
-        if cached is None:
-            fut = self._register_send_waiter(msg)
-            cached = self._send_results.pop(key, None)
-            if cached is not None:
-                self._send_waiters.pop(key, None)
-        if cached is not None:
-            if isinstance(cached, TdError):
-                raise cached
-            return cached
+        return await self._await_send_result(
+            msg, timeout=timeout, stall_tracker=stall_tracker,
+            cancel_on_stall=cancel_on_stall)
+
+    async def wait_messages_sent(self, messages, progress_cb=None):
+        """等一组待发消息（相册）结果，共享一个上传卡死检测器。
+
+        返回与 messages 等长的结果列表，失败项为异常对象（不抛），
+        与原 gather(return_exceptions=True) 口径一致；卡死时整组
+        待发消息一并删除取消，避免残缺组继续上传占队列。
+        """
+        stop = self.track_uploads(messages, progress_cb or (lambda *a: None))
         try:
-            return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
-            raise TdError({"code": 0, "message": "send timeout"})
+            results = await asyncio.gather(
+                *(self.wait_message_sent(
+                    m, stall_tracker=stop.tracker, cancel_on_stall=False)
+                  for m in messages),
+                return_exceptions=True)
+        finally:
+            stop()
+        stalled = [
+            m for m, r in zip(messages, results)
+            if isinstance(r, TdError)
+            and "upload stalled" in (r.message or "")]
+        if stalled:
+            # 只取消卡死的那几条待发消息；已成功的绝不删（防误删），
+            # 残缺组处理仍归调用方原有校验逻辑。
+            by_chat = {}
+            for m in stalled:
+                chat_id = _as_int(m.get("chat_id"))
+                msg_id = _as_int(m.get("id")) >> 20
+                if chat_id and msg_id > 0:
+                    by_chat.setdefault(chat_id, []).append(msg_id)
+            for chat_id, ids in by_chat.items():
+                try:
+                    await self.delete_messages(chat_id, ids)
+                    logging.warning(
+                        "Upload stall cancelled pending ids=%s chat=%s",
+                        ids, chat_id)
+                except Exception:
+                    logging.exception(
+                        "Upload stall cancel FAILED ids=%s chat=%s",
+                        ids, chat_id)
+        return list(results)
 
     async def forward_messages(self, to_chat_id, from_chat_id, message_ids,
                                send_copy=False, remove_caption=False,

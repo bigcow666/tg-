@@ -388,6 +388,7 @@ class TransferJob:
     status_message: object = None
     cache_dir: str | None = None
     cancelled: bool = False
+    retry_count: int = 0
     kind: str = "tg"
     custom_name: str | None = None
 
@@ -395,6 +396,28 @@ JOB_QUEUE = asyncio.Queue()
 JOBS = {}
 USER_JOBS = {}
 QUEUE_WORKERS = []
+MAX_RETRYABLE_REQUEUES = 3
+RETRYABLE_REQUEUE_DELAY = 5
+SHUTTING_DOWN = False
+WORKERS_STARTED = False
+
+
+def ensure_queue_workers(force=False):
+    """保证队列 worker 活着：取消/清缓存/新任务后 worker 若已退出
+    （误判 shutdown 等），在这里拉起，避免队列假运行无人执行
+    （2026-12-30：取消旧任务后新任务排队不动）。进程关停中不拉起。
+    """
+    global WORKERS_STARTED
+    if SHUTTING_DOWN:
+        return
+    if not WORKERS_STARTED and not force:
+        return
+    WORKERS_STARTED = True
+    QUEUE_WORKERS[:] = [w for w in QUEUE_WORKERS if not w.done()]
+    while len(QUEUE_WORKERS) < MAX_CONCURRENT_TASKS:
+        worker_id = len(QUEUE_WORKERS) + 1
+        QUEUE_WORKERS.append(asyncio.create_task(transfer_worker(worker_id)))
+        logging.warning("Queue worker %s (re)started by supervisor.", worker_id)
 
 # ============================================================
 # 持久化任务队列 / 唯一总状态消息
@@ -508,6 +531,7 @@ def serialize_job(job):
         "status": job.status,
         "cache_dir": job.cache_dir,
         "cancelled": bool(job.cancelled),
+        "retry_count": int(job.retry_count),
         "kind": job.kind,
         "custom_name": job.custom_name,
     }
@@ -599,6 +623,7 @@ def load_persistent_queue():
                 status="排队中",
                 cache_dir=item.get("cache_dir"),
                 cancelled=False,
+                retry_count=int(item.get("retry_count") or 0),
                 kind=kind,
                 custom_name=item.get("custom_name") or None,
             )
@@ -2510,17 +2535,12 @@ async def upload_media_group(
                     target_chat_id, contents,
                     reply_to_message_id=reply_to)
                 sent_messages = res.get("messages") or []
-                stop = bot_td.track_uploads(sent_messages, _on_progress)
-                try:
-                    # 逐个收集结果：整组可能部分成功、部分失败
-                    # （Group send failed），成功的不能重发，
-                    # 只把失败的单独补发，避免残缺组+重复组。
-                    results = await asyncio.gather(
-                        *(bot_td.wait_message_sent(m)
-                          for m in sent_messages),
-                        return_exceptions=True)
-                finally:
-                    stop()
+                # 逐个收集结果：整组可能部分成功、部分失败
+                # （Group send failed），成功的不能重发，
+                # 只把失败的单独补发，避免残缺组+重复组。
+                # wait_messages_sent 带上传卡死检测（与下载同口径）。
+                results = await bot_td.wait_messages_sent(
+                    sent_messages, progress_cb=_on_progress)
                 waited = []
                 failed_indexes = []
                 for i, r in enumerate(results):
@@ -2603,6 +2623,9 @@ async def upload_media_group(
                     first_sent_id = msg_id(chunk_sent[0])
             except Exception as album_error:
                 logging.exception("Album send FAILED: %s", album_error)
+                if isinstance(album_error, TdError) and \
+                        "upload stalled" in (album_error.message or ""):
+                    raise
                 if not ALBUM_DIAGNOSTIC_MODE:
                     raise
                 # 诊断回退：逐个单独发送，定位坏文件；全部成功则视为成功。
@@ -4681,6 +4704,7 @@ async def cancel_specific_handler(event):
                     global BATCH_CANCELLED
                     BATCH_CANCELLED += 1
                     await event.reply(f"🛑 已取消排队任务 [{short_id}]")
+                ensure_queue_workers()
                 save_persistent_queue()
                 await refresh_global_status()
                 return
@@ -4716,6 +4740,7 @@ async def cancelall_handler(event):
 
     total = cancelled_running + cancelled_queued
 
+    ensure_queue_workers()
     save_persistent_queue()
     await refresh_global_status()
 
@@ -4761,6 +4786,7 @@ async def clearqueue_handler(event):
 
     global BATCH_TOTAL, BATCH_COMPLETED, BATCH_FAILED, BATCH_CANCELLED, FAILED_TASKS
     BATCH_TOTAL = BATCH_COMPLETED = BATCH_FAILED = BATCH_CANCELLED = 0
+    ensure_queue_workers()
     save_persistent_queue()
     await refresh_global_status()
     await event.reply("🧹 任务队列已全部清空。\n缓存不会删除。")
@@ -4853,6 +4879,7 @@ async def retry_handler(event):
         JOBS[job_id] = job
         USER_JOBS.setdefault(user_id, []).append(job_id)
         BATCH_TOTAL += 1
+        ensure_queue_workers()
         await JOB_QUEUE.put(job)
 
     save_persistent_queue()
@@ -4922,6 +4949,7 @@ async def clearcache_handler(event):
         )
         return
 
+    ensure_queue_workers()
     before = cache_size_gb()
     cleanup_old_tasks()
     after = cache_size_gb()
@@ -5042,6 +5070,7 @@ async def link_handler(event):
         JOBS[job_id] = job
         USER_JOBS.setdefault(event.sender_id, []).append(job_id)
         BATCH_TOTAL += 1
+        ensure_queue_workers()
         await JOB_QUEUE.put(job)
 
 
@@ -5101,31 +5130,59 @@ async def transfer_worker(worker_id):
             try:
                 result = await job.task
             except RetryableTransferError as e:
-                # 网络/Telegram 连接问题：保留任务，不计失败。
-                retryable = True
-                job.status = "排队中"
-                logging.warning(
-                    "Job kept for retry after Telegram/network interruption: %s (%s)",
-                    job.job_id,
-                    e,
-                )
+                # 网络/Telegram 连接问题：保留任务重试，但有上限；
+                # 超限进失败存档，不无限回队占满单 worker
+                # （2026-12-30：超时任务循环 8 小时）。
+                job.retry_count += 1
+                if job.retry_count > MAX_RETRYABLE_REQUEUES:
+                    retryable = False
+                    result = False
+                    JOB_STATUS_TEXTS[job.job_id] = (
+                        f"重试 {MAX_RETRYABLE_REQUEUES} 次仍中断：{e}")
+                    logging.error(
+                        "Job retry exhausted (%s/%s), marking failed: %s (%s)",
+                        job.retry_count, MAX_RETRYABLE_REQUEUES,
+                        job.job_id, e)
+                else:
+                    retryable = True
+                    job.status = "排队中"
+                    logging.warning(
+                        "Job kept for retry %s/%s after Telegram/network "
+                        "interruption: %s (%s)",
+                        job.retry_count, MAX_RETRYABLE_REQUEUES,
+                        job.job_id, e)
             except asyncio.CancelledError:
-                # systemd restart、机器人关闭或进程退出时：
-                # 不把当前任务转换成“失败”。保持运行中并持久化，
-                # 下一次启动会自动恢复为排队中。
-                interrupted = True
-                logging.warning(
-                    "Job interrupted by bot shutdown/restart; preserving: %s",
-                    job.job_id,
-                )
-                # worker 自己被取消时必须把取消传下去：吞掉会让
-                # worker 回到队列等待、main 的 gather 永远等不到，
-                # 进程假运行、队列再也不动（2026-12-25 卡死根因）。
                 current = asyncio.current_task()
                 if current is not None and current.cancelling():
+                    interrupted = True
                     job.status = "运行中"
                     save_persistent_queue()
+                    logging.warning(
+                        "Job interrupted by bot shutdown/restart; "
+                        "preserving: %s", job.job_id)
                     raise
+                if job.cancelled:
+                    # 用户 /cancelall 取消运行任务：只取消任务，
+                    # worker 必须继续跑下一个，不能误判 shutdown 退出。
+                    interrupted = False
+                    logging.info(
+                        "Job cancelled by user: %s", job.job_id)
+                else:
+                    # systemd restart、机器人关闭或进程退出时：
+                    # 不把当前任务转换成“失败”。保持运行中并持久化，
+                    # 下一次启动会自动恢复为排队中。
+                    interrupted = True
+                    logging.warning(
+                        "Job interrupted by bot shutdown/restart; "
+                        "preserving: %s", job.job_id)
+                    # worker 自己被取消时必须把取消传下去：吞掉会让
+                    # worker 回到队列等待、main 的 gather 永远等不到，
+                    # 进程假运行、队列再也不动（2026-12-25 卡死根因）。
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        job.status = "运行中"
+                        save_persistent_queue()
+                        raise
             except Exception:
                 logging.exception("Unhandled job exception: %s", job.job_id)
 
@@ -5197,7 +5254,8 @@ async def transfer_worker(worker_id):
                 logging.info("Queue worker %s stopping (shutdown).", worker_id)
                 return
             if job.status == "排队中" and not job.cancelled:
-                await asyncio.sleep(5)
+                await asyncio.sleep(RETRYABLE_REQUEUE_DELAY)
+                ensure_queue_workers()
                 await JOB_QUEUE.put(job)
 
 
@@ -5412,18 +5470,15 @@ async def main():
     logging.info("Restored persistent jobs: %s", len(restored_jobs))
     logging.info("Starting FIFO queue workers: %s", MAX_CONCURRENT_TASKS)
 
-    for worker_id in range(1, MAX_CONCURRENT_TASKS + 1):
-        QUEUE_WORKERS.append(
-            asyncio.create_task(
-                transfer_worker(worker_id)
-            )
-        )
+    ensure_queue_workers(force=True)
 
     logging.info("Waiting for Telegram message links...")
 
     try:
         await asyncio.Event().wait()
     finally:
+        global SHUTTING_DOWN
+        SHUTTING_DOWN = True
         logging.info("Stopping queue workers...")
 
         # 退出清理超 10 秒硬退出兜底：队列已存盘、重启自动恢复，
