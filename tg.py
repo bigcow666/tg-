@@ -34,7 +34,7 @@ from pathlib import Path
 
 SERVICE = "tg-media-bot"
 # 管理脚本自身版本：四段数字，每次推送末位 +1，与机器人 VERSION 同步递增。
-SCRIPT_VERSION = "1.0.0.1"
+SCRIPT_VERSION = "1.0.0.2"
 REMOTE_SCRIPT_URL = (
     "https://raw.githubusercontent.com/bigcow666/tg-/main/tg.py"
 )

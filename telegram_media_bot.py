@@ -46,7 +46,7 @@ from td_client import (
 # ============================================================
 # 机器人版本号：四段数字，每次推送末位 +1（1.0.0.1 -> 1.0.0.2）。
 # 启动日志、/start、/status、队列总状态都显示它，一眼分清当前版与新版。
-VERSION = "1.0.0.1"
+VERSION = "1.0.0.2"
 
 API_ID = 12345678
 API_HASH = "PUT_YOUR_API_HASH_HERE"
@@ -2362,6 +2362,82 @@ def _gif_dimensions(path):
     return width, height
 
 
+async def _probe_document_mp4(path):
+    """document 型 mp4/m4v 能否改按 video 发（内嵌可播）。
+
+    合规才返回 (duration, width, height)：视频流 h264、音频
+    aac/mp3/无、时长宽高 >0。不合规返回 (None, 原因)，调用方
+    保留 document 并记日志；不自动转码（单 worker 队列，转码
+    大文件堵队列，画质/体积也变，2026-12-31 li 定版口径）。
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,pix_fmt,width,height,duration:"
+            "stream_disposition=attached_pic:format=duration",
+            "-of", "json", str(path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+    except Exception as exc:
+        return None, f"ffprobe 异常: {exc}"
+    if proc.returncode != 0:
+        return None, f"ffprobe 失败 rc={proc.returncode}"
+    try:
+        data = json.loads(stdout.decode("utf-8", errors="ignore"))
+    except Exception:
+        return None, "ffprobe 输出不是 JSON"
+    streams = data.get("streams") or []
+    videos = [
+        s for s in streams
+        if s.get("codec_type") == "video"
+        and not (s.get("disposition") or {}).get("attached_pic")
+    ]
+    if not videos:
+        return None, "无视频流"
+    video = videos[0]
+    vcodec = str(video.get("codec_name") or "").lower()
+    if vcodec != "h264":
+        return None, f"视频编码 {vcodec or '未知'} 不是 h264"
+    pix_fmt = str(video.get("pix_fmt") or "").lower()
+    if pix_fmt not in ("yuv420p", "yuvj420p"):
+        # h264 10bit/4:4:4 等客户端不保证可播，同样保留 document
+        return None, f"视频像素格式 {pix_fmt or '未知'} 不是 8bit 4:2:0（10bit 等不保证可播）"
+    for stream in streams:
+        if stream.get("codec_type") != "audio":
+            continue
+        acodec = str(stream.get("codec_name") or "").lower()
+        if acodec not in ("aac", "mp3"):
+            return None, f"音频编码 {acodec or '未知'} 不是 aac/mp3"
+    try:
+        duration = float(
+            (data.get("format") or {}).get("duration")
+            or video.get("duration") or 0)
+        width = int(video.get("width") or 0)
+        height = int(video.get("height") or 0)
+    except (TypeError, ValueError):
+        return None, "时长/宽高不是数字"
+    if duration <= 0 or width <= 0 or height <= 0:
+        return None, f"时长/宽高无效 duration={duration} {width}x{height}"
+    return (duration, width, height), ""
+
+
+async def _make_video_content(path, caption, duration, width, height):
+    """video 内容（supports_streaming 由 make_file_content 带）。"""
+    thumb_path = await _generate_video_thumbnail(path)
+    content = make_file_content(
+        "video", path, caption,
+        duration=max(1, int(duration)) if duration else 0,
+        width=width, height=height,
+        thumbnail_path=str(thumb_path) if thumb_path else None,
+    )
+    if thumb_path:
+        content["_thumb_path"] = str(thumb_path)
+    return content
+
+
 async def _build_upload_content(file_path, caption, kind=None):
     """构造 TDLib inputMessage* 内容。
 
@@ -2395,15 +2471,8 @@ async def _build_upload_content(file_path, caption, kind=None):
 
     if kind == "video":
         duration, width, height = await _get_video_metadata(path)
-        thumb_path = await _generate_video_thumbnail(path)
-        content = make_file_content(
-            "video", path, caption,
-            duration=int(duration), width=width, height=height,
-            thumbnail_path=str(thumb_path) if thumb_path else None,
-        )
-        if thumb_path:
-            content["_thumb_path"] = str(thumb_path)
-        return content
+        return await _make_video_content(
+            path, caption, duration, width, height)
 
     # gif 一律按 animation 发（真动图可自动播放）；只带 image/gif
     # mime 的 document 客户端不自动播（2026-12-27 真机定版）。
@@ -2413,6 +2482,25 @@ async def _build_upload_content(file_path, caption, kind=None):
             "animation", path, caption,
             width=dims[0] if dims else 0,
             height=dims[1] if dims else 0)
+
+    # document 型 mp4/m4v：文件本身是 mp4、只是来源消息类型是
+    # document，编码合规（h264 + aac/mp3/无音频）就改按 video 发，
+    # 客户端内嵌可播，不用下载（2026-12-31 li「一会改一下」）。
+    # HEVC 等不合规保留 document 并记原因，不自动转码；/range 是
+    # 服务器内部复制不走这里，类型原样保留。媒体组混排防线在
+    # upload_media_group 分批层（同批有 document 整批不转）。
+    if kind == "document" and suffix in (".mp4", ".m4v"):
+        meta, reason = await _probe_document_mp4(path)
+        if meta is not None:
+            duration, width, height = meta
+            logging.info(
+                "document mp4 转可播放 video: file=%s %sx%s duration=%s",
+                path.name, width, height, int(duration))
+            return await _make_video_content(
+                path, caption, duration, width, height)
+        logging.warning(
+            "document mp4 保留 document 不转可播放: file=%s 原因=%s"
+            "（不自动转码）", path.name, reason)
 
     if kind in ("audio", "animation", "voice", "video_note", "sticker"):
         return make_file_content(kind, path, caption)
@@ -2476,6 +2564,9 @@ async def upload_media_group(
         contents = []
         thumb_paths = []
         try:
+            item_captions = []
+            converted_indexes = []
+            thumb_by_index = {}
             for index, file_path in enumerate(chunk_files):
                 item_caption = caption if index == 0 else ""
                 kind = kinds[chunk_start + index] if kinds else None
@@ -2484,7 +2575,40 @@ async def upload_media_group(
                 thumb = content.pop("_thumb_path", None)
                 if thumb:
                     thumb_paths.append(thumb)
+                    thumb_by_index[index] = thumb
+                item_captions.append(item_caption or "")
+                if kind == "document" \
+                        and Path(file_path).suffix.lower() in (".mp4", ".m4v") \
+                        and content.get("@type") == "inputMessageVideo":
+                    converted_indexes.append(index)
                 contents.append(content)
+
+            # 媒体组混排防线：同批只要还有 document（pdf、document
+            # 型 jpg、转不了的 HEVC mp4 等），document 型 mp4 整批
+            # 不转、保持 document——video 与 document 混册会被
+            # TDLib 以 "Document can't be mixed" 拒绝，降级单发又
+            # 破媒体组形态。纯 mp4 组、mp4+照片组无 document，照转。
+            if converted_indexes and any(
+                    c.get("@type") == "inputMessageDocument"
+                    for c in contents):
+                logging.warning(
+                    "媒体组混排整批不转可播放（保组形态）: "
+                    "document 项=%s, 本可转的 mp4=%s",
+                    [Path(chunk_files[i]).name for i, c in enumerate(contents)
+                     if c.get("@type") == "inputMessageDocument"],
+                    [Path(chunk_files[i]).name for i in converted_indexes])
+                for index in converted_indexes:
+                    contents[index] = make_file_content(
+                        "document", chunk_files[index],
+                        item_captions[index])
+                    thumb = thumb_by_index.pop(index, None)
+                    if thumb:
+                        if thumb in thumb_paths:
+                            thumb_paths.remove(thumb)
+                        try:
+                            Path(thumb).unlink(missing_ok=True)
+                        except Exception:
+                            pass
 
             # 上传进度可视化：与下载同一套展示（文件名/进度条/速度/
             # 预计剩余），刷新节奏照旧（1 秒采样、状态编辑节流不变）。
